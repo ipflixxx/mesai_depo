@@ -11,6 +11,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(MesaiUpdaterPlugin.class);
         registerPlugin(MesaiAlarmPlugin.class);
         registerPlugin(MesaiAdsPlugin.class);
+        registerPlugin(MesaiAutoTrackPlugin.class);
         super.onCreate(savedInstanceState);
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {

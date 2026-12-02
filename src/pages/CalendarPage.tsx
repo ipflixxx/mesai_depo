@@ -4,13 +4,17 @@ import { MonthlyCalendarGrid } from '../components/MonthlyCalendarGrid';
 import { useMesai } from '../context/MesaiContext';
 import { formatTemplate } from '../i18n';
 import {
+  filterEntriesForActiveProfile,
   formatCurrency,
   formatDuration,
   formatLocalizedDate,
   formatMonthYear,
+  formatRatePercentLabel,
   getTodayDateString,
   getWorkTypeLabel,
+  resolveEffectiveEntryRatePercent,
   summarizeEntries,
+  summarizeOvertimeByRate,
 } from '../utils/calculations';
 
 export const CalendarPage: React.FC = () => {
@@ -43,41 +47,44 @@ export const CalendarPage: React.FC = () => {
     [entries, monthPrefix]
   );
 
-  const monthSummary = useMemo(() => summarizeEntries(monthEntries), [monthEntries]);
-  const allTimeSummary = useMemo(() => summarizeEntries(entries), [entries]);
+  const activeMonthEntries = useMemo(
+    () => filterEntriesForActiveProfile(monthEntries, settings),
+    [monthEntries, settings]
+  );
+  const activeAllEntries = useMemo(
+    () => filterEntriesForActiveProfile(entries, settings),
+    [entries, settings]
+  );
 
-  // %50 ve %100 mesailerden gelen kazanç ve süre dağılımı (gerçekleşen kayıtlar)
+  const monthSummary = useMemo(
+    () => summarizeEntries(activeMonthEntries, { includePlanned: true }),
+    [activeMonthEntries]
+  );
+  const allTimeSummary = useMemo(
+    () => summarizeEntries(activeAllEntries, { includePlanned: true }),
+    [activeAllEntries]
+  );
+
+  // %50, %75, %100 ve özel oranlı mesailerden gelen kazanç ve süre dağılımı
   const overtimeRateBreakdown = useMemo(() => {
-    let rate50Earnings = 0;
-    let rate50Minutes = 0;
-    let rate100Earnings = 0;
-    let rate100Minutes = 0;
+    const buckets = summarizeOvertimeByRate(activeMonthEntries, settings, todayStr, {
+      includePlanned: true,
+    });
+    const byRate = new Map(buckets.map((b) => [b.ratePercent, b]));
+    const customBuckets = buckets.filter(
+      (b) => b.ratePercent !== 50 && b.ratePercent !== 75 && b.ratePercent !== 100
+    );
 
-    for (const e of monthEntries) {
-      if (e.isPlanned || e.date > todayStr) continue;
-      if (e.workType === 'paid_leave' || e.workType === 'unpaid_leave') continue;
-      if (e.estimatedEarnings <= 0 && e.overtimeDurationMinutes <= 0) continue;
-
-      let percent: 50 | 100;
-      if (e.overtimeRatePercent === 50 || e.overtimeRatePercent === 100) {
-        percent = e.overtimeRatePercent;
-      } else if (e.workType === 'weekend' || e.workType === 'holiday') {
-        percent = settings.weekendMultiplier >= 2.0 ? 100 : 50;
-      } else {
-        percent = settings.overtimeMultiplier >= 2.0 ? 100 : 50;
-      }
-
-      if (percent === 100) {
-        rate100Earnings += e.estimatedEarnings;
-        rate100Minutes += e.overtimeDurationMinutes;
-      } else {
-        rate50Earnings += e.estimatedEarnings;
-        rate50Minutes += e.overtimeDurationMinutes;
-      }
-    }
-
-    return { rate50Earnings, rate50Minutes, rate100Earnings, rate100Minutes };
-  }, [monthEntries, todayStr, settings.overtimeMultiplier, settings.weekendMultiplier]);
+    return {
+      rate50Earnings: byRate.get(50)?.earnings ?? 0,
+      rate50Minutes: byRate.get(50)?.minutes ?? 0,
+      rate75Earnings: byRate.get(75)?.earnings ?? 0,
+      rate75Minutes: byRate.get(75)?.minutes ?? 0,
+      rate100Earnings: byRate.get(100)?.earnings ?? 0,
+      rate100Minutes: byRate.get(100)?.minutes ?? 0,
+      customBuckets,
+    };
+  }, [activeMonthEntries, settings, todayStr]);
 
   const prevMonth = () => {
     if (viewMonth === 0) {
@@ -169,9 +176,12 @@ export const CalendarPage: React.FC = () => {
           </div>
         </div>
 
-        {/* %50 ve %100 Mesailerden Gelen Para (Kesilme Olmadan Sığar) */}
-        <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
-          <div className="rounded-2xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07] p-3 min-[360px]:p-3.5 sm:p-4 min-w-0">
+        {/* %50, %75 ve %100 Mesailerden Gelen Para (Kesilme Olmadan Sığar) */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
+          <div
+            data-testid="earnings-card-50"
+            className="rounded-2xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07] p-3 min-[360px]:p-3.5 sm:p-4 min-w-0"
+          >
             <p className="text-[11px] sm:text-xs font-medium text-[#77827B] dark:text-[#929B95]">
               {t.earningsPage.from50}
             </p>
@@ -194,7 +204,36 @@ export const CalendarPage: React.FC = () => {
             </p>
           </div>
 
-          <div className="rounded-2xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07] p-3 min-[360px]:p-3.5 sm:p-4 min-w-0">
+          <div
+            data-testid="earnings-card-75"
+            className="rounded-2xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07] p-3 min-[360px]:p-3.5 sm:p-4 min-w-0"
+          >
+            <p className="text-[11px] sm:text-xs font-medium text-[#77827B] dark:text-[#929B95]">
+              {t.earningsPage.from75}
+            </p>
+            <p
+              dir="ltr"
+              className="mt-1.5 font-display text-[15px] min-[360px]:text-base min-[390px]:text-lg sm:text-xl font-extrabold text-[#DB2777] dark:text-[#F472B6] tabular-nums whitespace-nowrap"
+            >
+              {overtimeRateBreakdown.rate75Earnings > 0 ? '+' : ''}
+              {formatCurrency(
+                overtimeRateBreakdown.rate75Earnings,
+                settings.currency,
+                0,
+                language
+              )}
+            </p>
+            <p className="mt-1 font-sans sm:font-mono text-[11px] text-[#77827B] dark:text-[#929B95] tabular-nums">
+              {formatTemplate(t.earningsPage.overtimeSuffix, {
+                duration: formatDuration(overtimeRateBreakdown.rate75Minutes, language),
+              })}
+            </p>
+          </div>
+
+          <div
+            data-testid="earnings-card-100"
+            className="col-span-2 sm:col-span-1 rounded-2xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07] p-3 min-[360px]:p-3.5 sm:p-4 min-w-0"
+          >
             <p className="text-[11px] sm:text-xs font-medium text-[#77827B] dark:text-[#929B95]">
               {t.earningsPage.from100}
             </p>
@@ -217,6 +256,36 @@ export const CalendarPage: React.FC = () => {
             </p>
           </div>
         </div>
+
+        {overtimeRateBreakdown.customBuckets.length > 0 && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
+            {overtimeRateBreakdown.customBuckets.map((bucket) => (
+              <div
+                key={bucket.ratePercent}
+                data-testid={`earnings-card-${bucket.ratePercent}`}
+                className="rounded-2xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07] p-3 min-[360px]:p-3.5 sm:p-4 min-w-0"
+              >
+                <p className="text-[11px] sm:text-xs font-medium text-[#77827B] dark:text-[#929B95]">
+                  {formatTemplate(t.dashboard.recentSummaryRateRow, {
+                    rate: formatRatePercentLabel(bucket.ratePercent, language),
+                  })}
+                </p>
+                <p
+                  dir="ltr"
+                  className="mt-1.5 font-display text-[15px] min-[360px]:text-base min-[390px]:text-lg sm:text-xl font-extrabold text-[#159B61] dark:text-[#39D98A] tabular-nums whitespace-nowrap"
+                >
+                  {bucket.earnings > 0 ? '+' : ''}
+                  {formatCurrency(bucket.earnings, settings.currency, 0, language)}
+                </p>
+                <p className="mt-1 font-sans sm:font-mono text-[11px] text-[#77827B] dark:text-[#929B95] tabular-nums">
+                  {formatTemplate(t.earningsPage.overtimeSuffix, {
+                    duration: formatDuration(bucket.minutes, language),
+                  })}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
 
         <div className="pt-3 border-t border-[#D7E0DA] dark:border-white/[0.06] flex items-center justify-between gap-3 text-xs">
           <span className="text-[#77827B] dark:text-[#929B95]">
@@ -283,31 +352,20 @@ export const CalendarPage: React.FC = () => {
                   {monthEntries.map((entry) => {
                     const isLeave =
                       entry.workType === 'paid_leave' || entry.workType === 'unpaid_leave';
-                    const ratePct = isLeave
-                      ? null
-                      : entry.overtimeRatePercent ??
-                        (entry.workType === 'weekend' || entry.workType === 'holiday'
-                          ? settings.weekendMultiplier >= 2.0
-                            ? 100
-                            : 50
-                          : entry.overtimeDurationMinutes > 0 || entry.workType === 'overtime'
-                          ? settings.overtimeMultiplier >= 2.0
-                            ? 100
-                            : 50
-                          : null);
+                    const ratePct = resolveEffectiveEntryRatePercent(entry, settings);
                     const dotColor = isLeave
                       ? 'bg-[#2563EB] dark:bg-[#60A5FA]'
-                      : ratePct === 100
+                      : ratePct !== null && ratePct >= 100
                       ? 'bg-[#7C3AED] dark:bg-[#A78BFA]'
-                      : ratePct === 50
+                      : ratePct !== null && ratePct >= 75
+                      ? 'bg-[#DB2777] dark:bg-[#F472B6]'
+                      : ratePct !== null
                       ? 'bg-[#D97706] dark:bg-[#F59E0B]'
                       : 'bg-[#159B61] dark:bg-[#39D98A]';
                     const dateLabel = formatLocalizedDate(entry.date, false, language);
-                    const pctLabel = ratePct
-                      ? language === 'tr'
-                        ? `%${ratePct}`
-                        : `${ratePct}%`
-                      : '';
+                    const pctLabel = ratePct !== null ? formatRatePercentLabel(ratePct, language) : '';
+                    const isAutoEntry =
+                      entry.source === 'auto_overtime' || entry.source === 'auto_leave';
 
                     return (
                       <tr
@@ -321,6 +379,11 @@ export const CalendarPage: React.FC = () => {
                             <span className="text-[12px] min-[360px]:text-[13px] font-semibold text-[#2A302D] dark:text-[#F5F3EE] truncate">
                               {dateLabel}
                             </span>
+                            {isAutoEntry && (
+                              <span className="shrink-0 rounded-md bg-[#159B61]/12 dark:bg-[#39D98A]/14 px-1.5 py-0.5 text-[9.5px] font-semibold text-[#159B61] dark:text-[#39D98A]">
+                                {t.entryModal.autoBadge}
+                              </span>
+                            )}
                           </div>
                           <p className="ps-3.5 mt-0.5 text-[10.5px] min-[360px]:text-[11px] text-[#77827B] dark:text-[#929B95] truncate">
                             {getWorkTypeLabel(entry.workType, language)}
@@ -349,7 +412,7 @@ export const CalendarPage: React.FC = () => {
                               {entry.estimatedEarnings > 0 ? '+' : ''}
                               {formatCurrency(
                                 entry.estimatedEarnings,
-                                settings.currency,
+                                entry.currency ?? settings.currency,
                                 0,
                                 language
                               )}
@@ -399,31 +462,20 @@ export const CalendarPage: React.FC = () => {
                   {monthEntries.map((entry) => {
                     const isLeave =
                       entry.workType === 'paid_leave' || entry.workType === 'unpaid_leave';
-                    const ratePct = isLeave
-                      ? null
-                      : entry.overtimeRatePercent ??
-                        (entry.workType === 'weekend' || entry.workType === 'holiday'
-                          ? settings.weekendMultiplier >= 2.0
-                            ? 100
-                            : 50
-                          : entry.overtimeDurationMinutes > 0 || entry.workType === 'overtime'
-                          ? settings.overtimeMultiplier >= 2.0
-                            ? 100
-                            : 50
-                          : null);
+                    const ratePct = resolveEffectiveEntryRatePercent(entry, settings);
                     const dotColor = isLeave
                       ? 'bg-[#2563EB] dark:bg-[#60A5FA]'
-                      : ratePct === 100
+                      : ratePct !== null && ratePct >= 100
                       ? 'bg-[#7C3AED] dark:bg-[#A78BFA]'
-                      : ratePct === 50
+                      : ratePct !== null && ratePct >= 75
+                      ? 'bg-[#DB2777] dark:bg-[#F472B6]'
+                      : ratePct !== null
                       ? 'bg-[#D97706] dark:bg-[#F59E0B]'
                       : 'bg-[#159B61] dark:bg-[#39D98A]';
                     const dateLabel = formatLocalizedDate(entry.date, false, language);
-                    const pctLabel = ratePct
-                      ? language === 'tr'
-                        ? `%${ratePct}`
-                        : `${ratePct}%`
-                      : '';
+                    const pctLabel = ratePct !== null ? formatRatePercentLabel(ratePct, language) : '';
+                    const isAutoEntry =
+                      entry.source === 'auto_overtime' || entry.source === 'auto_leave';
 
                     return (
                       <tr
@@ -439,6 +491,11 @@ export const CalendarPage: React.FC = () => {
                             <span className={`w-2 h-2 rounded-full ${dotColor}`} />
                             {getWorkTypeLabel(entry.workType, language)}
                             {pctLabel ? ` · ${pctLabel}` : ''}
+                            {isAutoEntry && (
+                              <span className="rounded-md bg-[#159B61]/12 dark:bg-[#39D98A]/14 px-1.5 py-0.5 text-[10px] font-semibold text-[#159B61] dark:text-[#39D98A]">
+                                {t.entryModal.autoBadge}
+                              </span>
+                            )}
                           </span>
                         </td>
                         <td className="py-3 px-3 text-end font-mono text-xs text-[#77827B] dark:text-[#929B95] tabular-nums whitespace-nowrap">
@@ -460,7 +517,7 @@ export const CalendarPage: React.FC = () => {
                               {entry.estimatedEarnings > 0 ? '+' : ''}
                               {formatCurrency(
                                 entry.estimatedEarnings,
-                                settings.currency,
+                                entry.currency ?? settings.currency,
                                 0,
                                 language
                               )}

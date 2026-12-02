@@ -8,11 +8,14 @@ import { useResolvedDark } from '../hooks/useTheme';
 import { formatTemplate } from '../i18n';
 import {
   calculateHourlyRate,
+  filterEntriesForActiveProfile,
   formatCurrency,
   formatDuration,
   formatMonthYear,
+  formatRatePercentLabel,
   getTodayDateString,
   summarizeEntries,
+  summarizeOvertimeByRate,
 } from '../utils/calculations';
 
 export const DashboardPage: React.FC = () => {
@@ -41,11 +44,39 @@ export const DashboardPage: React.FC = () => {
   const monthTitle = formatMonthYear(viewYear, viewMonth, language);
 
   const monthEntries = useMemo(
-    () => entries.filter((e) => e.date.startsWith(monthPrefix)),
-    [entries, monthPrefix]
+    () =>
+      filterEntriesForActiveProfile(
+        entries.filter((e) => e.date.startsWith(monthPrefix)),
+        settings
+      ),
+    [entries, monthPrefix, settings]
   );
 
-  const monthSummary = useMemo(() => summarizeEntries(monthEntries), [monthEntries]);
+  const monthSummary = useMemo(
+    () => summarizeEntries(monthEntries, { includePlanned: true }),
+    [monthEntries]
+  );
+
+  const recentSummaryRates = useMemo(() => {
+    const buckets = summarizeOvertimeByRate(monthEntries, settings, todayStr, {
+      includePlanned: true,
+    });
+    const byRate = new Map<number, { ratePercent: number; minutes: number; earnings: number }>();
+    for (const b of buckets) {
+      byRate.set(b.ratePercent, b);
+    }
+
+    const baseRates = [50, 75, 100];
+    const rows = baseRates.map(
+      (r) => byRate.get(r) ?? { ratePercent: r, minutes: 0, earnings: 0 }
+    );
+    for (const b of buckets) {
+      if (b.ratePercent !== 50 && b.ratePercent !== 75 && b.ratePercent !== 100) {
+        rows.push(b);
+      }
+    }
+    return rows;
+  }, [monthEntries, settings, todayStr]);
 
   const handleToggleTheme = () => {
     void updateSettings({ themeMode: isDark ? 'light' : 'dark' });
@@ -198,13 +229,14 @@ export const DashboardPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Saatlik Ücretlerim (Kompakt Tek Satır — Kesilme Yok) */}
-        <div className="mt-3.5 pt-3 border-t border-[#D7E0DA] dark:border-white/[0.06] grid grid-cols-3 gap-1.5 min-[360px]:gap-2.5 sm:gap-4">
+        {/* Saatlik Ücretlerim (Normal, %50, %75, %100 — Kesilme Olmadan Sığar) */}
+        <div className="mt-3.5 pt-3 border-t border-[#D7E0DA] dark:border-white/[0.06] grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-4">
           <div className="min-w-0">
             <p className="text-[10.5px] min-[360px]:text-[11px] text-[#77827B] dark:text-[#929B95] truncate">
               {t.dashboard.rateNormal}
             </p>
             <p
+              data-testid="dashboard-rate-normal"
               dir="ltr"
               className="mt-0.5 font-sans sm:font-mono text-[11.5px] min-[360px]:text-xs sm:text-sm font-semibold text-[#2A302D] dark:text-[#F5F3EE] tabular-nums whitespace-nowrap"
             >
@@ -216,6 +248,7 @@ export const DashboardPage: React.FC = () => {
               {t.dashboard.rate50}
             </p>
             <p
+              data-testid="dashboard-rate-50"
               dir="ltr"
               className="mt-0.5 font-sans sm:font-mono text-[11.5px] min-[360px]:text-xs sm:text-sm font-semibold text-[#D97706] dark:text-[#F59E0B] tabular-nums whitespace-nowrap"
             >
@@ -223,10 +256,23 @@ export const DashboardPage: React.FC = () => {
             </p>
           </div>
           <div className="min-w-0">
+            <p className="text-[10.5px] min-[360px]:text-[11px] text-[#DB2777] dark:text-[#F472B6] font-medium truncate">
+              {t.dashboard.rate75}
+            </p>
+            <p
+              data-testid="dashboard-rate-75"
+              dir="ltr"
+              className="mt-0.5 font-sans sm:font-mono text-[11.5px] min-[360px]:text-xs sm:text-sm font-semibold text-[#DB2777] dark:text-[#F472B6] tabular-nums whitespace-nowrap"
+            >
+              {formatCurrency(hourlyRate * 1.75, settings.currency, 2, language)}
+            </p>
+          </div>
+          <div className="min-w-0">
             <p className="text-[10.5px] min-[360px]:text-[11px] text-[#7C3AED] dark:text-[#A78BFA] font-medium truncate">
               {t.dashboard.rate100}
             </p>
             <p
+              data-testid="dashboard-rate-100"
               dir="ltr"
               className="mt-0.5 font-sans sm:font-mono text-[11.5px] min-[360px]:text-xs sm:text-sm font-semibold text-[#7C3AED] dark:text-[#A78BFA] tabular-nums whitespace-nowrap"
             >
@@ -237,7 +283,10 @@ export const DashboardPage: React.FC = () => {
       </section>
 
       {/* 3. Son Kazanç Özeti */}
-      <section className="rounded-3xl bg-[#FFFFFF] dark:bg-[#191E1B] border border-[#CBD5CF] dark:border-white/[0.08] p-4 sm:p-6">
+      <section
+        data-testid="recent-earnings-summary-card"
+        className="rounded-3xl bg-[#FFFFFF] dark:bg-[#191E1B] border border-[#CBD5CF] dark:border-white/[0.08] p-4 sm:p-6"
+      >
         <div className="flex items-center justify-between gap-3 mb-4">
           <h2 className="text-base font-semibold text-[#17221B] dark:text-[#F4F7F5]">
             {t.dashboard.recentSummaryTitle}
@@ -251,9 +300,10 @@ export const DashboardPage: React.FC = () => {
         </div>
 
         <div className="divide-y divide-[#D7E0DA] dark:divide-white/[0.06] text-xs min-[360px]:text-[13px] sm:text-sm">
+          {/* 1. Toplam maaş */}
           <div className="py-2.5 flex items-center justify-between gap-3">
             <span className="min-w-0 text-[#77827B] dark:text-[#929B95]">
-              {t.dashboard.monthlyFixedSalary}
+              {t.dashboard.recentSummaryTotalSalary}
             </span>
             <span
               dir="ltr"
@@ -263,37 +313,49 @@ export const DashboardPage: React.FC = () => {
             </span>
           </div>
 
-          <div className="py-2.5 flex items-center justify-between gap-3">
-            <span className="min-w-0 text-[#77827B] dark:text-[#929B95]">
-              {formatTemplate(t.dashboard.overtimeEarningsLabel, {
-                duration: overtimeDurationText,
-              })}
-            </span>
-            <span
-              dir="ltr"
-              className="shrink-0 whitespace-nowrap font-sans sm:font-mono font-semibold text-[#D97706] dark:text-[#F59E0B] tabular-nums"
-            >
-              +{formatCurrency(monthSummary.overtimeEarnings, settings.currency, 0, language)}
-            </span>
-          </div>
+          {/* 2-5. %50, %75, %100 ve varsa diğer mesai oranları */}
+          {recentSummaryRates.map((row) => {
+            const rateLabel = formatRatePercentLabel(row.ratePercent, language);
+            const durationText = formatDuration(row.minutes, language);
+            const amountText = `${row.earnings > 0 ? '+' : ''}${formatCurrency(
+              row.earnings,
+              settings.currency,
+              0,
+              language
+            )}`;
+            const valueColorClass =
+              row.earnings <= 0
+                ? 'text-[#77827B] dark:text-[#929B95]'
+                : row.ratePercent >= 100
+                ? 'text-[#7C3AED] dark:text-[#A78BFA]'
+                : row.ratePercent >= 75
+                ? 'text-[#DB2777] dark:text-[#F472B6]'
+                : 'text-[#D97706] dark:text-[#F59E0B]';
 
-          <div className="py-2.5 flex items-center justify-between gap-3">
-            <span className="min-w-0 text-[#77827B] dark:text-[#929B95]">
-              {t.dashboard.weekendHolidayEarnings}
-            </span>
-            <span
-              dir="ltr"
-              className="shrink-0 whitespace-nowrap font-sans sm:font-mono font-semibold text-[#159B61] dark:text-[#39D98A] tabular-nums"
-            >
-              +
-              {formatCurrency(
-                monthSummary.weekendAndHolidayEarnings,
-                settings.currency,
-                0,
-                language
-              )}
-            </span>
-          </div>
+            return (
+              <div
+                key={row.ratePercent}
+                data-testid={`recent-summary-rate-${row.ratePercent}`}
+                className="py-2.5 flex items-center justify-between gap-3"
+              >
+                <span className="min-w-0 text-[#77827B] dark:text-[#929B95]">
+                  {formatTemplate(t.dashboard.recentSummaryRateRow, {
+                    rate: rateLabel,
+                  })}
+                </span>
+                <span
+                  dir="ltr"
+                  className="shrink-0 whitespace-nowrap font-sans sm:font-mono font-semibold tabular-nums flex items-center gap-1.5"
+                >
+                  <span className="text-[#77827B] dark:text-[#929B95] font-medium">
+                    {durationText}
+                  </span>
+                  <span className="text-[#77827B]/60 dark:text-[#929B95]/60">–</span>
+                  <span className={valueColorClass}>{amountText}</span>
+                </span>
+              </div>
+            );
+          })}
 
           {monthSummary.unpaidLeaveDeduction > 0 && (
             <div className="py-2.5 flex items-center justify-between gap-3">
@@ -309,12 +371,14 @@ export const DashboardPage: React.FC = () => {
             </div>
           )}
 
+          {/* 6. En altta genel toplam kazanç */}
           <div className="pt-3 flex items-center justify-between gap-3">
             <span className="min-w-0 font-semibold text-[#17221B] dark:text-[#F4F7F5]">
-              {formatTemplate(t.dashboard.estimatedTotalForMonth, { month: monthTitle })}
+              {t.dashboard.recentSummaryGrandTotal}
             </span>
             <span
               dir="ltr"
+              data-testid="recent-summary-grand-total"
               className="shrink-0 whitespace-nowrap font-sans sm:font-mono text-base sm:text-lg font-bold text-[#159B61] dark:text-[#39D98A] tabular-nums"
             >
               {formatCurrency(estimatedMonthlyTotal, settings.currency, 0, language)}

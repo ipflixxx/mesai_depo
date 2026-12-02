@@ -34,6 +34,11 @@ export interface MesaiUpdaterPlugin {
     mimeType: string;
     base64Data: string;
   }): Promise<{ shared: boolean }>;
+  saveFileToDevice(options: {
+    filename: string;
+    mimeType: string;
+    base64Data: string;
+  }): Promise<{ saved: boolean; path?: string; uri?: string }>;
   setSystemBarAppearance(options: { isDark: boolean }): Promise<void>;
   addListener(
     eventName: 'updateDownloadProgress',

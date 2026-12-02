@@ -1,14 +1,25 @@
 import { AppLanguage, formatTemplate, getLanguageMeta, getTranslations } from '../i18n';
+import { isOfficialHoliday } from '../services/holidayService';
 import {
+  AutoLeaveSettings,
+  AutoOvertimeSettings,
   CalculationPreview,
+  CountryCode,
   CurrencyCode,
   OverlapConflict,
+  OvertimeCategory,
+  OvertimeRateSettings,
   PeriodSummary,
   UserSettings,
   WorkEntry,
   WorkEntryInput,
   WorkType,
+  WorkplaceSettings,
 } from '../types/mesai';
+import {
+  getShiftWindowMillisForDate,
+  resolvePlannedScheduleForDate,
+} from './workSchedule';
 
 export const WORK_TYPE_LABELS: Record<WorkType, string> = {
   normal: 'Normal mesai',
@@ -25,8 +36,35 @@ export function getWorkTypeLabel(workType: WorkType, lang: AppLanguage = 'tr'): 
 
 export const CURRENCY_CONFIG: Record<CurrencyCode, { symbol: string; locale: string }> = {
   TRY: { symbol: '₺', locale: 'tr-TR' },
-  USD: { symbol: '$', locale: 'tr-TR' },
-  EUR: { symbol: '€', locale: 'tr-TR' },
+  USD: { symbol: '$', locale: 'en-US' },
+  EUR: { symbol: '€', locale: 'de-DE' },
+  GBP: { symbol: '£', locale: 'en-GB' },
+};
+
+export const DEFAULT_OVERTIME_RATES: OvertimeRateSettings = {
+  weekday: 50,
+  saturday: 50,
+  sunday: 100,
+  holiday: 100,
+};
+
+export const DEFAULT_WORKPLACE: WorkplaceSettings = {
+  name: '',
+  latitude: null,
+  longitude: null,
+  radiusMeters: 200,
+};
+
+export const DEFAULT_AUTO_OVERTIME: AutoOvertimeSettings = {
+  enabled: false,
+  graceMinutes: 15,
+  notifyOnStart: true,
+  notifyOnComplete: true,
+};
+
+export const DEFAULT_AUTO_LEAVE: AutoLeaveSettings = {
+  enabled: false,
+  promptOnUncertain: true,
 };
 
 export const DEFAULT_SETTINGS: UserSettings = {
@@ -52,6 +90,10 @@ export const DEFAULT_SETTINGS: UserSettings = {
     minute: 0,
     daysOfWeek: [1, 2, 3, 4, 5],
   },
+  overtimeRates: { ...DEFAULT_OVERTIME_RATES },
+  workplace: { ...DEFAULT_WORKPLACE },
+  autoOvertime: { ...DEFAULT_AUTO_OVERTIME },
+  autoLeave: { ...DEFAULT_AUTO_LEAVE },
 };
 
 export function getTodayDateString(): string {
@@ -192,11 +234,16 @@ export function getWeekStartKey(dateStr: string): string {
 }
 
 export function resolveOvertimeMultiplier(
-  overtimeRatePercent: 50 | 100 | undefined,
+  overtimeRatePercent: number | undefined,
   fallbackMultiplier: number
 ): number {
-  if (overtimeRatePercent === 50) return 1.5;
-  if (overtimeRatePercent === 100) return 2.0;
+  if (
+    typeof overtimeRatePercent === 'number' &&
+    Number.isFinite(overtimeRatePercent) &&
+    overtimeRatePercent >= 0
+  ) {
+    return 1 + overtimeRatePercent / 100;
+  }
   return fallbackMultiplier;
 }
 
@@ -211,14 +258,29 @@ export function calculateEntryPreview(
   lang: AppLanguage = 'tr'
 ): CalculationPreview {
   const hourlyRate = calculateHourlyRate(settings);
-  const shift = calculateShiftMinutes(
-    input.startTime,
-    input.endTime,
-    input.breakMinutes,
-    input.workType,
-    settings.dailyWorkHours,
-    lang
-  );
+  const hasManualDuration =
+    typeof input.manualDurationMinutes === 'number' &&
+    Number.isFinite(input.manualDurationMinutes) &&
+    input.manualDurationMinutes > 0 &&
+    input.workType !== 'paid_leave' &&
+    input.workType !== 'unpaid_leave';
+
+  const shift = hasManualDuration
+    ? {
+        totalSpanMinutes: Math.round(input.manualDurationMinutes!),
+        netMinutes: Math.round(input.manualDurationMinutes!),
+        isOvernight: false,
+        isValid: true,
+        validationError: undefined,
+      }
+    : calculateShiftMinutes(
+        input.startTime,
+        input.endTime,
+        input.breakMinutes,
+        input.workType,
+        settings.dailyWorkHours,
+        lang
+      );
 
   const planned = isFutureDate(input.date);
 
@@ -270,8 +332,13 @@ export function calculateEntryPreview(
     estimatedEarnings = hourlyRate * appliedMultiplier * (netMinutes / 60);
   } else {
     // 'normal' mesai: excess over daily or weekly target becomes overtime without double-counting
+    const activeCountry = settings.country ?? 'TR';
     const others = existingEntries.filter(
-      (e) => e.id !== input.id && e.workType === 'normal'
+      (e) =>
+        e.id !== input.id &&
+        e.workType === 'normal' &&
+        (!e.currency || e.currency === settings.currency) &&
+        (!e.country || e.country === activeCountry)
     );
 
     if (settings.overtimeCalculationMode === 'weekly') {
@@ -337,19 +404,54 @@ export function recalculateAllEntries(
   const dailyTarget = Math.round(settings.dailyWorkHours * 60);
   const weeklyTarget = Math.round(settings.weeklyWorkHours * 60);
 
+  const activeCountry = settings.country ?? 'TR';
+
   return sorted.map((entry) => {
-    const shift = calculateShiftMinutes(
-      entry.startTime,
-      entry.endTime,
-      entry.breakMinutes,
-      entry.workType,
-      settings.dailyWorkHours
-    );
+    // Preserve historical entries recorded under another country/currency untouched
+    const isForeignHistorical =
+      (entry.country !== undefined && entry.country !== activeCountry) ||
+      (entry.currency !== undefined && entry.currency !== settings.currency);
+    if (isForeignHistorical) {
+      return {
+        ...entry,
+        currency: entry.currency ?? settings.currency,
+        country: entry.country ?? activeCountry,
+        isPlanned: isFutureDate(entry.date),
+      };
+    }
+
+    const hasManualDuration =
+      typeof entry.manualDurationMinutes === 'number' &&
+      Number.isFinite(entry.manualDurationMinutes) &&
+      entry.manualDurationMinutes > 0 &&
+      entry.workType !== 'paid_leave' &&
+      entry.workType !== 'unpaid_leave';
+
+    const shift = hasManualDuration
+      ? {
+          netMinutes: Math.round(entry.manualDurationMinutes!),
+          isValid: true,
+        }
+      : calculateShiftMinutes(
+          entry.startTime,
+          entry.endTime,
+          entry.breakMinutes,
+          entry.workType,
+          settings.dailyWorkHours
+        );
     const netMinutes = shift.isValid ? shift.netMinutes : entry.calculatedDurationMinutes;
     const planned = isFutureDate(entry.date);
 
     let overtimeMinutes = 0;
     let estimatedEarnings = 0;
+
+    const effectiveRate =
+      typeof entry.overtimeRatePercent === 'number' && Number.isFinite(entry.overtimeRatePercent)
+        ? entry.overtimeRatePercent
+        : typeof entry.appliedOvertimeRatePercent === 'number' &&
+          Number.isFinite(entry.appliedOvertimeRatePercent)
+        ? entry.appliedOvertimeRatePercent
+        : undefined;
 
     if (entry.workType === 'paid_leave') {
       overtimeMinutes = 0;
@@ -359,17 +461,11 @@ export function recalculateAllEntries(
       estimatedEarnings = -(hourlyRate * (netMinutes / 60));
     } else if (entry.workType === 'overtime') {
       overtimeMinutes = netMinutes;
-      const mult = resolveOvertimeMultiplier(
-        entry.overtimeRatePercent,
-        settings.overtimeMultiplier
-      );
+      const mult = resolveOvertimeMultiplier(effectiveRate, settings.overtimeMultiplier);
       estimatedEarnings = hourlyRate * mult * (netMinutes / 60);
     } else if (entry.workType === 'weekend' || entry.workType === 'holiday') {
       overtimeMinutes = netMinutes;
-      const mult = resolveOvertimeMultiplier(
-        entry.overtimeRatePercent,
-        settings.weekendMultiplier
-      );
+      const mult = resolveOvertimeMultiplier(effectiveRate, settings.weekendMultiplier);
       estimatedEarnings = hourlyRate * mult * (netMinutes / 60);
     } else {
       // normal
@@ -388,18 +484,17 @@ export function recalculateAllEntries(
         overtimeMinutes = Math.max(0, netMinutes - regularMinutes);
         dailyRegularUsed.set(entry.date, used + regularMinutes);
       }
-      const mult = resolveOvertimeMultiplier(
-        entry.overtimeRatePercent,
-        settings.overtimeMultiplier
-      );
+      const mult = resolveOvertimeMultiplier(effectiveRate, settings.overtimeMultiplier);
       estimatedEarnings =
-        overtimeMinutes > 0
-          ? hourlyRate * mult * (overtimeMinutes / 60)
-          : 0;
+        overtimeMinutes > 0 ? hourlyRate * mult * (overtimeMinutes / 60) : 0;
     }
 
     return {
       ...entry,
+      overtimeRatePercent: effectiveRate ?? entry.overtimeRatePercent,
+      appliedOvertimeRatePercent: effectiveRate ?? entry.appliedOvertimeRatePercent,
+      currency: entry.currency ?? settings.currency,
+      country: entry.country ?? activeCountry,
       calculatedDurationMinutes: netMinutes,
       overtimeDurationMinutes: overtimeMinutes,
       estimatedEarnings,
@@ -459,13 +554,17 @@ export function detectEntryOverlaps(
 }
 
 /**
- * Aggregates realized entries for any filtered set (week, month, year, or today).
- * Future planned entries are excluded from realized totals and counted in plannedCount.
+ * Aggregates entries for any filtered set (week, month, year, or today).
+ * By default excludes future planned entries; pass `{ includePlanned: true }` to include all entries in the period.
  */
-export function summarizeEntries(entries: WorkEntry[]): PeriodSummary {
+export function summarizeEntries(
+  entries: WorkEntry[],
+  options?: { includePlanned?: boolean }
+): PeriodSummary {
   const today = getTodayDateString();
   const realized = entries.filter((e) => !e.isPlanned && e.date <= today);
   const planned = entries.filter((e) => e.isPlanned || e.date > today);
+  const counted = options?.includePlanned ? entries : realized;
 
   let totalMinutes = 0;
   let overtimeMinutes = 0;
@@ -477,8 +576,9 @@ export function summarizeEntries(entries: WorkEntry[]): PeriodSummary {
   let weekendAndHolidayEarnings = 0;
 
   const dayDurationMap = new Map<string, number>();
+  const overtimeDaySet = new Set<string>();
 
-  for (const e of realized) {
+  for (const e of counted) {
     if (e.workType === 'paid_leave') {
       leaveDays += 1;
       continue;
@@ -489,8 +589,19 @@ export function summarizeEntries(entries: WorkEntry[]): PeriodSummary {
       continue;
     }
 
+    const effectiveOvertimeMinutes =
+      e.overtimeDurationMinutes > 0
+        ? e.overtimeDurationMinutes
+        : e.workType === 'normal'
+        ? 0
+        : e.calculatedDurationMinutes;
+
     totalMinutes += e.calculatedDurationMinutes;
-    overtimeMinutes += e.overtimeDurationMinutes;
+    overtimeMinutes += effectiveOvertimeMinutes;
+
+    if (effectiveOvertimeMinutes > 0) {
+      overtimeDaySet.add(e.date);
+    }
 
     if (e.workType === 'weekend') {
       weekendMinutes += e.calculatedDurationMinutes;
@@ -506,6 +617,7 @@ export function summarizeEntries(entries: WorkEntry[]): PeriodSummary {
   }
 
   const workedDaysCount = dayDurationMap.size;
+  const overtimeDaysCount = overtimeDaySet.size;
   const averageDailyMinutes = workedDaysCount > 0 ? totalMinutes / workedDaysCount : 0;
 
   let longestDayDate: string | null = null;
@@ -532,11 +644,24 @@ export function summarizeEntries(entries: WorkEntry[]): PeriodSummary {
     weekendAndHolidayEarnings,
     totalExtraEarnings,
     workedDaysCount,
+    overtimeDaysCount,
     averageDailyMinutes,
     longestDayDate,
     longestDayMinutes,
     plannedCount: planned.length,
   };
+}
+
+export function filterEntriesForActiveProfile(
+  entries: WorkEntry[],
+  settings: Pick<UserSettings, 'currency' | 'country'>
+): WorkEntry[] {
+  const activeCountry = settings.country ?? 'TR';
+  return entries.filter(
+    (e) =>
+      (!e.currency || e.currency === settings.currency) &&
+      (!e.country || e.country === activeCountry)
+  );
 }
 
 export function formatCurrency(
@@ -626,3 +751,312 @@ export function formatMonthYear(
   const raw = new Intl.DateTimeFormat(locale, { month: 'long', year: 'numeric' }).format(dt);
   return raw.charAt(0).toLocaleUpperCase(locale) + raw.slice(1);
 }
+
+export function formatRatePercentLabel(ratePercent: number, lang: AppLanguage = 'tr'): string {
+  const clean = Math.round(ratePercent * 100) / 100;
+  return lang === 'tr' ? `%${clean}` : `${clean}%`;
+}
+
+export function getIsoWeekday(dateStr: string): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return 1;
+  const jsDay = new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0=Sun..6=Sat
+  return jsDay === 0 ? 7 : jsDay;
+}
+
+export function getEffectiveWorkdays(settings: UserSettings): number[] {
+  if (settings.workSchedule?.mode === 'fixed' && Array.isArray(settings.workSchedule.fixed?.workdays)) {
+    const fixedDays = Array.from(
+      new Set(settings.workSchedule.fixed.workdays.filter((d) => d >= 1 && d <= 7))
+    ).sort((a, b) => a - b);
+    if (fixedDays.length > 0) return fixedDays;
+  }
+  if (settings.workSchedule?.mode === 'flexible' && settings.workSchedule.flexible?.weekdayRules) {
+    const flexDays: number[] = [];
+    for (let d = 1; d <= 7; d++) {
+      if (settings.workSchedule.flexible.weekdayRules[d]?.enabled) {
+        flexDays.push(d);
+      }
+    }
+    if (flexDays.length > 0) return flexDays;
+  }
+  const alarmDays = settings.alarm?.daysOfWeek;
+  if (Array.isArray(alarmDays) && alarmDays.length > 0) {
+    return Array.from(new Set(alarmDays.filter((d) => d >= 1 && d <= 7))).sort((a, b) => a - b);
+  }
+  const count = Math.max(1, Math.min(7, Math.round(settings.weeklyWorkDays || 5)));
+  const days: number[] = [];
+  for (let i = 1; i <= count; i++) days.push(i);
+  return days;
+}
+
+export function normalizeOvertimeRates(
+  partial?: Partial<OvertimeRateSettings>
+): OvertimeRateSettings {
+  const sanitize = (v: unknown, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1000 ? v : fallback;
+  return {
+    weekday: sanitize(partial?.weekday, DEFAULT_OVERTIME_RATES.weekday),
+    saturday: sanitize(partial?.saturday, DEFAULT_OVERTIME_RATES.saturday),
+    sunday: sanitize(partial?.sunday, DEFAULT_OVERTIME_RATES.sunday),
+    holiday: sanitize(partial?.holiday, DEFAULT_OVERTIME_RATES.holiday),
+  };
+}
+
+export function detectOvertimeCategoryForDate(
+  dateStr: string,
+  country: CountryCode = 'TR',
+  workType?: WorkType
+): OvertimeCategory {
+  if (workType === 'holiday' || isOfficialHoliday(dateStr, country)) {
+    return 'holiday';
+  }
+  const isoDay = getIsoWeekday(dateStr);
+  if (isoDay === 6) return 'saturday';
+  if (isoDay === 7 || workType === 'weekend') return 'sunday';
+  return 'weekday';
+}
+
+export function getConfiguredRateForCategory(
+  settings: UserSettings,
+  category: OvertimeCategory
+): number {
+  const rates = normalizeOvertimeRates(settings.overtimeRates);
+  return rates[category];
+}
+
+export function getConfiguredRateForDate(
+  dateStr: string,
+  settings: UserSettings,
+  workType?: WorkType
+): { category: OvertimeCategory; ratePercent: number } {
+  const category = detectOvertimeCategoryForDate(dateStr, settings.country ?? 'TR', workType);
+  return { category, ratePercent: getConfiguredRateForCategory(settings, category) };
+}
+
+export function resolveEffectiveEntryRatePercent(
+  entry: WorkEntry,
+  settings: Pick<UserSettings, 'overtimeMultiplier' | 'weekendMultiplier' | 'overtimeRates' | 'country'>
+): number | null {
+  if (entry.workType === 'paid_leave' || entry.workType === 'unpaid_leave') return null;
+  const hasOvertime =
+    entry.overtimeDurationMinutes > 0 ||
+    entry.workType === 'overtime' ||
+    entry.workType === 'weekend' ||
+    entry.workType === 'holiday';
+  if (!hasOvertime) return null;
+
+  if (
+    typeof entry.overtimeRatePercent === 'number' &&
+    Number.isFinite(entry.overtimeRatePercent) &&
+    entry.overtimeRatePercent >= 0
+  ) {
+    return Math.round(entry.overtimeRatePercent * 100) / 100;
+  }
+  if (
+    typeof entry.appliedOvertimeRatePercent === 'number' &&
+    Number.isFinite(entry.appliedOvertimeRatePercent) &&
+    entry.appliedOvertimeRatePercent >= 0
+  ) {
+    return Math.round(entry.appliedOvertimeRatePercent * 100) / 100;
+  }
+
+  if (entry.overtimeCategory && settings.overtimeRates) {
+    return settings.overtimeRates[entry.overtimeCategory];
+  }
+
+  if (entry.workType === 'weekend' || entry.workType === 'holiday') {
+    const raw = (settings.weekendMultiplier - 1) * 100;
+    return Number.isFinite(raw) && raw >= 0 ? Math.round(raw * 100) / 100 : 100;
+  }
+  const raw = (settings.overtimeMultiplier - 1) * 100;
+  return Number.isFinite(raw) && raw >= 0 ? Math.round(raw * 100) / 100 : 50;
+}
+
+export interface RateBucketSummary {
+  ratePercent: number;
+  minutes: number;
+  earnings: number;
+}
+
+export function summarizeOvertimeByRate(
+  entries: WorkEntry[],
+  settings: Pick<UserSettings, 'overtimeMultiplier' | 'weekendMultiplier' | 'overtimeRates' | 'country'>,
+  todayStr: string = getTodayDateString(),
+  options?: { includePlanned?: boolean }
+): RateBucketSummary[] {
+  const map = new Map<number, RateBucketSummary>();
+
+  for (const e of entries) {
+    if (!options?.includePlanned && (e.isPlanned || e.date > todayStr)) continue;
+    if (e.workType === 'paid_leave' || e.workType === 'unpaid_leave') continue;
+
+    const mins =
+      e.overtimeDurationMinutes > 0
+        ? e.overtimeDurationMinutes
+        : e.workType === 'normal'
+        ? 0
+        : e.calculatedDurationMinutes;
+    if (mins <= 0 && e.estimatedEarnings <= 0) continue;
+
+    const rate = resolveEffectiveEntryRatePercent(e, settings) ?? 50;
+
+    const existing = map.get(rate) ?? { ratePercent: rate, minutes: 0, earnings: 0 };
+    existing.minutes += mins;
+    existing.earnings += e.estimatedEarnings;
+    map.set(rate, existing);
+  }
+
+  return Array.from(map.values()).sort((a, b) => a.ratePercent - b.ratePercent);
+}
+
+/**
+ * Computes clean start/end HH:mm and net minutes for a verified automatic overtime session.
+ * IMPORTANT: `verifiedExitMillis` MUST be the real exit timestamp BEFORE any exit grace wait,
+ * so the 15-minute verification delay is strictly excluded from worked overtime.
+ */
+export function computeAutoOvertimeSession(params: {
+  date: string;
+  startMillis: number;
+  verifiedExitMillis: number;
+  settings: UserSettings;
+  existingEntries: WorkEntry[];
+}): { valid: boolean; reason?: string; input?: WorkEntryInput } {
+  const { date, startMillis, verifiedExitMillis, settings, existingEntries } = params;
+
+  const alreadyHasAuto = existingEntries.some(
+    (e) => e.date === date && e.source === 'auto_overtime'
+  );
+  if (alreadyHasAuto) {
+    return { valid: false, reason: 'already_recorded_today' };
+  }
+
+  const plan = resolvePlannedScheduleForDate(date, settings);
+  if (plan.kind === 'leave') {
+    return { valid: false, reason: 'on_leave' };
+  }
+
+  let effectiveStartMillis = startMillis;
+  if (plan.isWorkday) {
+    const { shiftEndMillis } = getShiftWindowMillisForDate(date, plan.startTime, plan.endTime);
+    if (verifiedExitMillis <= shiftEndMillis) {
+      return { valid: false, reason: 'before_shift_end' };
+    }
+    effectiveStartMillis = Math.max(startMillis, shiftEndMillis);
+  }
+
+  const diffMs = verifiedExitMillis - effectiveStartMillis;
+  const durationMinutes = Math.floor(diffMs / 60000);
+  if (durationMinutes < 1) {
+    return { valid: false, reason: 'duration_too_short' };
+  }
+
+  const startDt = new Date(effectiveStartMillis);
+  const exitDt = new Date(verifiedExitMillis);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const startTime = `${pad(startDt.getHours())}:${pad(startDt.getMinutes())}`;
+  const endTime = `${pad(exitDt.getHours())}:${pad(exitDt.getMinutes())}`;
+
+  const { category, ratePercent } = getConfiguredRateForDate(date, settings);
+  const workType: WorkType =
+    category === 'holiday'
+      ? 'holiday'
+      : category === 'saturday' || category === 'sunday'
+      ? 'weekend'
+      : 'overtime';
+
+  return {
+    valid: true,
+    input: {
+      date,
+      startTime,
+      endTime,
+      breakMinutes: 0,
+      workType,
+      overtimeRatePercent: ratePercent,
+      overtimeCategory: category,
+      source: 'auto_overtime',
+      autoVerifiedExitAt: exitDt.toISOString(),
+      manualDurationMinutes: Math.min(1440, durationMinutes),
+      notes: '',
+    },
+  };
+}
+
+export type AutoLeaveEvaluation =
+  | { action: 'none'; reason: string }
+  | { action: 'create_leave'; date: string }
+  | {
+      action: 'prompt_uncertain';
+      date: string;
+      reason: 'permission_missing' | 'gps_unavailable' | 'device_rebooted' | 'tracking_uncertain';
+    };
+
+/**
+ * Strict false-positive-safe evaluator for end-of-day automatic leave creation.
+ * Never creates an automatic leave unless:
+ * - autoLeave.enabled is true
+ * - date is a configured workday and NOT an official public holiday
+ * - date has no existing entries yet
+ * - verifiedWorkplacePresence is false
+ * - device reliability is verified (permission granted, GPS available, no shift-window reboot)
+ */
+export function evaluateAutoLeaveForDay(params: {
+  date: string;
+  settings: UserSettings;
+  existingEntries: WorkEntry[];
+  verifiedWorkplacePresence: boolean;
+  locationPermissionGranted: boolean;
+  gpsAvailable: boolean;
+  deviceRebootedDuringShift: boolean;
+  trackingArmedBeforeShift: boolean;
+}): AutoLeaveEvaluation {
+  const {
+    date,
+    settings,
+    existingEntries,
+    verifiedWorkplacePresence,
+    locationPermissionGranted,
+    gpsAvailable,
+    deviceRebootedDuringShift,
+    trackingArmedBeforeShift,
+  } = params;
+
+  if (!settings.autoLeave?.enabled) {
+    return { action: 'none', reason: 'disabled' };
+  }
+
+  if (existingEntries.some((e) => e.date === date)) {
+    return { action: 'none', reason: 'entry_exists' };
+  }
+
+  const plannedDay = resolvePlannedScheduleForDate(date, settings);
+  if (!plannedDay.isWorkday) {
+    return { action: 'none', reason: 'not_workday' };
+  }
+
+  const country = settings.country ?? 'TR';
+  if (isOfficialHoliday(date, country)) {
+    return { action: 'none', reason: 'official_holiday' };
+  }
+
+  if (verifiedWorkplacePresence) {
+    return { action: 'none', reason: 'presence_verified' };
+  }
+
+  if (!locationPermissionGranted) {
+    return { action: 'prompt_uncertain', date, reason: 'permission_missing' };
+  }
+  if (!gpsAvailable) {
+    return { action: 'prompt_uncertain', date, reason: 'gps_unavailable' };
+  }
+  if (deviceRebootedDuringShift) {
+    return { action: 'prompt_uncertain', date, reason: 'device_rebooted' };
+  }
+  if (!trackingArmedBeforeShift) {
+    return { action: 'prompt_uncertain', date, reason: 'tracking_uncertain' };
+  }
+
+  return { action: 'create_leave', date };
+}
+

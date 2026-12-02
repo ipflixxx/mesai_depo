@@ -55,6 +55,11 @@ export const AppShell: React.FC = () => {
         return 'handled';
       }
 
+      if (location.pathname.startsWith('/ayarlar/')) {
+        navigate('/ayarlar');
+        return 'handled';
+      }
+
       if (location.pathname !== '/') {
         navigate('/');
         return 'handled';

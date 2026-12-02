@@ -1,11 +1,13 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowLeft, ArrowRight, Check, Moon, Smartphone, Sun } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, ArrowRight, Check, Globe, Moon, Smartphone, Sun } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
+import { COUNTRIES, CountryManager, DEFAULT_COUNTRY_SETTINGS } from '../country/CountryManager';
+import { ALL_CURRENCIES, CurrencyManager } from '../country/CurrencyManager';
 import { useMesai } from '../context/MesaiContext';
 import { MesaiWordmark } from './MesaiWordmark';
 import { NumericInput, parseLocaleNumber } from './NumericInput';
 import { AppLanguage, SUPPORTED_LANGUAGES, formatTemplate } from '../i18n';
-import { CurrencyCode, SalaryType, ThemeMode, UserSettings } from '../types/mesai';
+import { CountryCode, CurrencyCode, SalaryType, ThemeMode, UserSettings } from '../types/mesai';
 import {
   DEFAULT_SETTINGS,
   calculateHourlyRate,
@@ -17,17 +19,40 @@ const TOTAL_STEPS = 4;
 export const OnboardingFlow: React.FC = () => {
   const { settings, completeOnboarding, updateSettings, language, isRtl, t, setLanguage } =
     useMesai();
+
+  const initialDetection = useMemo(() => {
+    if (settings.country) {
+      return { country: settings.country, source: 'region' as const };
+    }
+    return CountryManager.detectDeviceCountry();
+  }, [settings.country]);
+
   const [step, setStep] = useState<number>(1);
   const [isDone, setIsDone] = useState<boolean>(false);
+  const [needsManualCountry, setNeedsManualCountry] = useState<boolean>(
+    () => !settings.country && initialDetection.country === null
+  );
+  const [showCountryPicker, setShowCountryPicker] = useState<boolean>(false);
 
-  const [form, setForm] = useState<UserSettings>({
+  const resolvedInitialCountry: CountryCode = initialDetection.country ?? 'TR';
+
+  const [form, setForm] = useState<UserSettings>(() => ({
     ...DEFAULT_SETTINGS,
     ...settings,
-    currency: settings.currency || 'TRY',
+    country: initialDetection.country ?? undefined,
+    countrySettings: CountryManager.normalizeCountrySettings(
+      settings.countrySettings ?? DEFAULT_COUNTRY_SETTINGS
+    ),
+    currency:
+      settings.country || initialDetection.country
+        ? settings.country
+          ? settings.currency
+          : CurrencyManager.getDefaultCurrencyForCountry(resolvedInitialCountry)
+        : settings.currency || 'TRY',
     overtimeMultiplier: settings.overtimeMultiplier || 1.5,
     weekendMultiplier: settings.weekendMultiplier || 2.0,
     themeMode: settings.themeMode || 'dark',
-  });
+  }));
   const [salaryText, setSalaryText] = useState<string>(
     form.monthlySalary > 0 ? String(form.monthlySalary) : ''
   );
@@ -73,6 +98,17 @@ export const OnboardingFlow: React.FC = () => {
   const handleThemeSelect = (mode: ThemeMode) => {
     setForm((prev) => ({ ...prev, themeMode: mode }));
     void updateSettings({ themeMode: mode });
+  };
+
+  const handleSelectOnboardingCountry = (code: CountryCode) => {
+    setForm((prev) => ({
+      ...prev,
+      country: code,
+      currency: CurrencyManager.getDefaultCurrencyForCountry(code),
+      countrySettings: CountryManager.normalizeCountrySettings(prev.countrySettings),
+    }));
+    setNeedsManualCountry(false);
+    setShowCountryPicker(false);
   };
 
   const handleDailyHoursTextChange = (val: string) => {
@@ -185,6 +221,8 @@ export const OnboardingFlow: React.FC = () => {
     const parsedSalary = parseLocaleNumber(salaryText) ?? form.monthlySalary;
     await completeOnboarding({
       ...form,
+      country: form.country ?? 'TR',
+      countrySettings: CountryManager.normalizeCountrySettings(form.countrySettings),
       language: settings.language,
       monthlySalary: parsedSalary,
       onboardingCompleted: true,
@@ -198,6 +236,73 @@ export const OnboardingFlow: React.FC = () => {
     dailyWorkHours: parseLocaleNumber(dailyWorkHoursText) ?? form.dailyWorkHours,
     weeklyWorkDays: parseLocaleNumber(weeklyWorkDaysText) ?? form.weeklyWorkDays,
   });
+
+  const activeCountryCode: CountryCode = form.country ?? 'TR';
+  const activeCountryDef = CountryManager.getDefinition(activeCountryCode);
+  const selectableCurrencies = CurrencyManager.getSelectableCurrencies(activeCountryCode);
+
+  if (needsManualCountry) {
+    return (
+      <div className="min-h-screen flex flex-col justify-between bg-[#F6F8F6] dark:bg-[#101211] px-4 py-6 sm:py-10 pt-safe pb-safe">
+        <div className="w-full max-w-lg mx-auto">
+          <div className="flex items-center justify-between gap-2 mb-8">
+            <MesaiWordmark size="sm" />
+            <select
+              aria-label={t.onboarding.languageLabel}
+              value={language}
+              onChange={(e) => void setLanguage(e.target.value as AppLanguage)}
+              className="min-h-[34px] rounded-xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07] px-2.5 text-xs font-medium text-[#17221B] dark:text-[#F4F7F5] focus:outline-none focus:ring-2 focus:ring-[#159B61] dark:focus:ring-[#39D98A]"
+            >
+              {SUPPORTED_LANGUAGES.map((langMeta) => (
+                <option key={langMeta.code} value={langMeta.code}>
+                  {langMeta.nativeName}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="mb-6">
+            <h1 className="text-2xl sm:text-3xl font-bold text-[#17221B] dark:text-[#F4F7F5] tracking-tight text-balance">
+              {t.countries.manualTitle}
+            </h1>
+            <p className="mt-2 text-sm text-[#77827B] dark:text-[#929B95]">
+              {t.countries.manualDesc}
+            </p>
+          </div>
+
+          <div className="rounded-3xl bg-[#FFFFFF] dark:bg-[#191E1B] border border-[#CBD5CF] dark:border-white/[0.08] p-4 sm:p-6 space-y-2.5">
+            {COUNTRIES.map((c) => (
+              <button
+                key={c.code}
+                type="button"
+                onClick={() => handleSelectOnboardingCountry(c.code)}
+                className="w-full min-h-[54px] rounded-2xl px-4 py-3 bg-[#EEF2EF]/75 dark:bg-[#222925]/70 border border-[#CFD8D2] dark:border-white/[0.07] hover:border-[#159B61] dark:hover:border-[#39D98A] flex items-center justify-between gap-3 text-start transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="text-xl leading-none shrink-0">{c.flag}</span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-[#17221B] dark:text-[#F4F7F5] truncate">
+                      {t.countries.names[c.code]}
+                    </div>
+                    <div className="text-[11px] text-[#77827B] dark:text-[#929B95]">
+                      {c.taxSupported
+                        ? `${c.currency} · ${formatTemplate(t.countries.taxYearBadge, { year: c.taxYear })}`
+                        : t.countries.unsupportedBadge}
+                    </div>
+                  </div>
+                </div>
+                <ArrowRight className="w-4 h-4 text-[#77827B] dark:text-[#929B95] shrink-0 rtl:rotate-180" />
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <p className="mt-6 text-center text-xs text-[#77827B] dark:text-[#929B95]">
+          {t.onboarding.tagline}
+        </p>
+      </div>
+    );
+  }
 
   if (isDone) {
     return (
@@ -327,6 +432,64 @@ export const OnboardingFlow: React.FC = () => {
             >
               {step === 1 && (
                 <>
+                  {/* Country Auto-Detection / Switcher Banner */}
+                  <div className="rounded-2xl bg-[#EEF2EF]/90 dark:bg-[#222925]/80 border border-[#CFD8D2] dark:border-white/[0.07] p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Globe className="w-4 h-4 text-[#159B61] dark:text-[#39D98A] shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-[#17221B] dark:text-[#F4F7F5]">
+                            {formatTemplate(t.countries.welcomeDetected, {
+                              flag: activeCountryDef.flag,
+                              country: t.countries.names[activeCountryCode],
+                            })}
+                          </p>
+                          {initialDetection.country === activeCountryCode && (
+                            <p className="text-[11px] text-[#77827B] dark:text-[#929B95] mt-0.5">
+                              {t.countries.detectedHint}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowCountryPicker((v) => !v)}
+                        className="min-h-[32px] px-2.5 rounded-xl bg-[#FFFFFF] dark:bg-[#191E1B] border border-[#CFD8D2] dark:border-white/[0.08] text-[11px] font-semibold text-[#159B61] dark:text-[#39D98A] whitespace-nowrap shrink-0"
+                      >
+                        {showCountryPicker ? t.countries.hideCountryList : t.countries.changeCountry}
+                      </button>
+                    </div>
+
+                    {activeCountryCode === 'OTHER' && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                        {t.countries.unsupportedNotice}
+                      </p>
+                    )}
+
+                    {showCountryPicker && (
+                      <div className="pt-2 border-t border-[#CFD8D2] dark:border-white/[0.07] grid grid-cols-2 gap-1.5">
+                        {COUNTRIES.map((c) => {
+                          const selected = c.code === activeCountryCode;
+                          return (
+                            <button
+                              key={c.code}
+                              type="button"
+                              onClick={() => handleSelectOnboardingCountry(c.code)}
+                              className={`min-h-[38px] rounded-xl px-2.5 py-1.5 border flex items-center gap-2 text-start text-xs font-medium transition-colors ${
+                                selected
+                                  ? 'border-[#159B61] dark:border-[#39D98A] bg-[#159B61]/10 dark:bg-[#39D98A]/12 text-[#159B61] dark:text-[#39D98A]'
+                                  : 'border-[#CFD8D2] dark:border-white/[0.07] bg-[#FFFFFF] dark:bg-[#191E1B] text-[#17221B] dark:text-[#F4F7F5]'
+                              }`}
+                            >
+                              <span className="shrink-0">{c.flag}</span>
+                              <span className="truncate">{t.countries.names[c.code]}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                   <div>
                     <h2 className="text-base font-semibold text-[#17221B] dark:text-[#F4F7F5]">
                       {t.onboarding.step1Title}
@@ -390,13 +553,13 @@ export const OnboardingFlow: React.FC = () => {
                         <label className="block text-xs font-medium text-[#77827B] dark:text-[#929B95] mb-1.5">
                           {t.onboarding.currency}
                         </label>
-                        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07]">
-                          {(['TRY', 'USD', 'EUR'] as CurrencyCode[]).map((cur) => (
+                        <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07]">
+                          {(selectableCurrencies.length ? selectableCurrencies : ALL_CURRENCIES).map((cur) => (
                             <button
                               key={cur}
                               type="button"
-                              onClick={() => setForm({ ...form, currency: cur })}
-                              className={`min-h-[36px] rounded-lg text-xs font-mono font-medium transition-colors ${
+                              onClick={() => setForm({ ...form, currency: cur as CurrencyCode })}
+                              className={`min-h-[36px] rounded-lg text-[11px] font-mono font-medium transition-colors ${
                                 form.currency === cur
                                   ? 'bg-[#FFFFFF] dark:bg-[#191E1B] border border-[#CFD8D2] dark:border-white/[0.07] text-[#17221B] dark:text-[#F4F7F5]'
                                   : 'text-[#77827B] dark:text-[#929B95]'

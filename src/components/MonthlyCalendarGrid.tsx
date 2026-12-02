@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { CalendarDays, ChevronLeft, ChevronRight, List, Plus, Trash2 } from 'lucide-react';
+import { CalendarClock, CalendarDays, ChevronLeft, ChevronRight, List, Moon, Plus, Trash2 } from 'lucide-react';
 import { useMesai } from '../context/MesaiContext';
+import { DayScheduleModal } from './DayScheduleModal';
 import { AppLanguage, formatTemplate } from '../i18n';
 import { CurrencyCode, WorkEntry } from '../types/mesai';
 import {
@@ -10,9 +11,12 @@ import {
   formatDuration,
   formatLocalizedDate,
   formatMonthYear,
+  formatRatePercentLabel,
   getTodayDateString,
   getWorkTypeLabel,
+  resolveEffectiveEntryRatePercent,
 } from '../utils/calculations';
+import { resolvePlannedScheduleForDate } from '../utils/workSchedule';
 
 function formatCalendarMobileCurrency(
   amount: number,
@@ -56,55 +60,50 @@ function resolveEntryRatePercent(
   entry: WorkEntry,
   overtimeMultiplier: number,
   weekendMultiplier: number
-): 50 | 100 | null {
-  if (entry.workType === 'paid_leave' || entry.workType === 'unpaid_leave') return null;
-  const hasOvertime =
-    entry.overtimeDurationMinutes > 0 ||
-    entry.workType === 'overtime' ||
-    entry.workType === 'weekend' ||
-    entry.workType === 'holiday';
-  if (!hasOvertime) return null;
-
-  if (entry.overtimeRatePercent === 50 || entry.overtimeRatePercent === 100) {
-    return entry.overtimeRatePercent;
-  }
-  if (entry.workType === 'weekend' || entry.workType === 'holiday') {
-    return weekendMultiplier >= 2.0 ? 100 : 50;
-  }
-  return overtimeMultiplier >= 2.0 ? 100 : 50;
+): number | null {
+  return resolveEffectiveEntryRatePercent(entry, {
+    overtimeMultiplier,
+    weekendMultiplier,
+  });
 }
+
+type EntryTone = 'normal' | 'rate50' | 'rate75' | 'rate100' | 'leave';
 
 function getEntryTypeSummary(
   entry: WorkEntry,
   overtimeMultiplier: number,
   weekendMultiplier: number,
   lang: AppLanguage
-): { label: string; tone: 'normal' | 'rate50' | 'rate100' | 'leave' } {
+): { label: string; tone: EntryTone } {
   const typeLabel = getWorkTypeLabel(entry.workType, lang);
   if (entry.workType === 'paid_leave' || entry.workType === 'unpaid_leave') {
     return { label: typeLabel, tone: 'leave' };
   }
   const ratePercent = resolveEntryRatePercent(entry, overtimeMultiplier, weekendMultiplier);
-  if (ratePercent === 100) {
-    const pct = lang === 'tr' ? '%100' : '100%';
-    return { label: `${typeLabel} · ${pct}`, tone: 'rate100' };
+  if (ratePercent === null) {
+    return { label: typeLabel, tone: 'normal' };
   }
-  if (ratePercent === 50) {
-    const pct = lang === 'tr' ? '%50' : '50%';
-    return { label: `${typeLabel} · ${pct}`, tone: 'rate50' };
-  }
-  return { label: typeLabel, tone: 'normal' };
+  const pct = formatRatePercentLabel(ratePercent, lang);
+  const tone: EntryTone =
+    ratePercent >= 100
+      ? 'rate100'
+      : ratePercent >= 75
+      ? 'rate75'
+      : 'rate50';
+  return { label: `${typeLabel} · ${pct}`, tone };
 }
 
-function getToneTextClass(tone: 'normal' | 'rate50' | 'rate100' | 'leave'): string {
+function getToneTextClass(tone: EntryTone): string {
   if (tone === 'rate50') return 'text-[#D97706] dark:text-[#F59E0B]';
+  if (tone === 'rate75') return 'text-[#DB2777] dark:text-[#F472B6]';
   if (tone === 'rate100') return 'text-[#7C3AED] dark:text-[#A78BFA]';
   if (tone === 'leave') return 'text-[#2563EB] dark:text-[#60A5FA]';
   return 'text-[#159B61] dark:text-[#39D98A]';
 }
 
-function getToneDotClass(tone: 'normal' | 'rate50' | 'rate100' | 'leave'): string {
+function getToneDotClass(tone: EntryTone): string {
   if (tone === 'rate50') return 'bg-[#D97706] dark:bg-[#F59E0B]';
+  if (tone === 'rate75') return 'bg-[#DB2777] dark:bg-[#F472B6]';
   if (tone === 'rate100') return 'bg-[#7C3AED] dark:bg-[#A78BFA]';
   if (tone === 'leave') return 'bg-[#2563EB] dark:bg-[#60A5FA]';
   return 'bg-[#159B61] dark:bg-[#39D98A]';
@@ -147,8 +146,9 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
   overtimeMultiplier = 1.5,
   weekendMultiplier = 2.0,
 }) => {
-  const { language, locale, t } = useMesai();
+  const { settings, language, locale, t } = useMesai();
   const [displayMode, setDisplayMode] = useState<'calendar' | 'list'>('calendar');
+  const [isDayPlanModalOpen, setIsDayPlanModalOpen] = useState(false);
   const todayStr = getTodayDateString();
   const hasCellDetailText = showEarningsInCells || showHoursInCells;
   const monthPrefix = `${viewYear}-${String(viewMonth + 1).padStart(2, '0')}`;
@@ -179,6 +179,11 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
     [entriesByDate, selectedDate]
   );
 
+  const selectedDayPlan = useMemo(
+    () => resolvePlannedScheduleForDate(selectedDate, settings),
+    [selectedDate, settings]
+  );
+
   const calendarDays = useMemo(() => {
     const firstDayOfMonth = new Date(viewYear, viewMonth, 1);
     const totalDays = new Date(viewYear, viewMonth + 1, 0).getDate();
@@ -198,7 +203,7 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
   return (
     <section
       aria-label={t.calendar.ariaLabel}
-      className="rounded-3xl bg-[#FFFFFF] dark:bg-[#191E1B] border border-[#CBD5CF] dark:border-white/[0.08] p-3 min-[360px]:p-3.5 sm:p-6"
+      className="rounded-3xl bg-[#FFFFFF] dark:bg-[#191E1B] border border-[#CBD5CF] dark:border-white/[0.08] px-2 min-[390px]:px-2.5 py-3 sm:p-6"
     >
       {/* Month, View Switcher & Navigation */}
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5 sm:mb-5 px-0.5 sm:px-0">
@@ -275,11 +280,11 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
       {displayMode === 'calendar' ? (
         <>
           {/* Weekday Headers (Monday start, exact alignment with day cells) */}
-          <div className="grid grid-cols-7 gap-[clamp(0.375rem,2vw,0.75rem)] mb-2 sm:mb-2.5">
+          <div className="grid grid-cols-7 gap-x-1 min-[390px]:gap-x-1.5 sm:gap-x-3 mb-1.5 sm:mb-2.5">
             {t.calendar.weekdays.map((day, i) => (
               <div
                 key={`${day}-${i}`}
-                className={`min-w-0 text-center text-[clamp(0.6875rem,2.8vw,0.75rem)] font-semibold py-1 ${
+                className={`min-w-0 text-center text-[11px] min-[390px]:text-xs font-semibold py-1 ${
                   i >= 5
                     ? 'text-[#77827B]/80 dark:text-[#929B95]/75'
                     : 'text-[#77827B] dark:text-[#929B95]'
@@ -290,8 +295,8 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
             ))}
           </div>
 
-          {/* Day Cells (responsive 7-column grid with equal spacing and 5/6-week uniformity) */}
-          <div className="grid grid-cols-7 auto-rows-fr gap-[clamp(0.375rem,2vw,0.75rem)]">
+          {/* Day Cells (balanced mobile proportions & crisp readability across viewports) */}
+          <div className="grid grid-cols-7 auto-rows-fr gap-x-1 gap-y-1.5 min-[390px]:gap-x-1.5 min-[390px]:gap-y-1.5 sm:gap-3">
             {calendarDays.map((cell, idx) => {
               if (!cell.dateStr || !cell.dayNum) {
                 return (
@@ -300,8 +305,8 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                     aria-hidden="true"
                     className={
                       hasCellDetailText
-                        ? 'min-w-0 min-h-[clamp(3.75rem,15.5vw,5.25rem)]'
-                        : 'min-w-0 min-h-[clamp(3rem,11vw,3.875rem)]'
+                        ? 'min-w-0 min-h-[2.45rem] min-[390px]:min-h-[2.625rem] sm:min-h-[5rem]'
+                        : 'min-w-0 min-h-[2.375rem] min-[390px]:min-h-[2.5rem] sm:min-h-[3.875rem]'
                     }
                   />
                 );
@@ -310,7 +315,9 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
               const dayEntries = entriesByDate.get(cell.dateStr) ?? [];
               let normalMinutes = 0;
               let rate50Minutes = 0;
+              let rate75Minutes = 0;
               let rate100Minutes = 0;
+              let otherOvertimeMinutes = 0;
               let hasLeave = false;
 
               for (const e of dayEntries) {
@@ -334,14 +341,22 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                   if (e.overtimeDurationMinutes > 0) {
                     if (ratePercent === 100) {
                       rate100Minutes += e.overtimeDurationMinutes;
-                    } else {
+                    } else if (ratePercent === 75) {
+                      rate75Minutes += e.overtimeDurationMinutes;
+                    } else if (ratePercent === 50 || ratePercent === null) {
                       rate50Minutes += e.overtimeDurationMinutes;
+                    } else {
+                      otherOvertimeMinutes += e.overtimeDurationMinutes;
                     }
                   }
                 } else if (ratePercent === 100) {
                   rate100Minutes += e.calculatedDurationMinutes;
+                } else if (ratePercent === 75) {
+                  rate75Minutes += e.calculatedDurationMinutes;
                 } else if (ratePercent === 50) {
                   rate50Minutes += e.calculatedDurationMinutes;
+                } else if (ratePercent !== null) {
+                  otherOvertimeMinutes += e.calculatedDurationMinutes;
                 } else {
                   normalMinutes += e.calculatedDurationMinutes;
                 }
@@ -349,9 +364,12 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
 
               const hasNormal = normalMinutes > 0;
               const hasRate50 = rate50Minutes > 0;
+              const hasRate75 = rate75Minutes > 0;
               const hasRate100 = rate100Minutes > 0;
+              const hasOtherOt = otherOvertimeMinutes > 0;
 
               const dayEarnings = dayEntries.reduce((sum, e) => sum + e.estimatedEarnings, 0);
+              const dayCurrency = dayEntries.find((e) => e.currency)?.currency ?? currency;
 
               const isSelected = selectedDate === cell.dateStr;
               const isToday = todayStr === cell.dateStr;
@@ -367,7 +385,9 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
 
               const cellToneSurface = hasRate100
                 ? 'bg-[#7C3AED]/[0.07] dark:bg-[#A78BFA]/[0.09] border-[#7C3AED]/25 dark:border-[#A78BFA]/25'
-                : hasRate50
+                : hasRate75
+                ? 'bg-[#DB2777]/[0.07] dark:bg-[#F472B6]/[0.09] border-[#DB2777]/25 dark:border-[#F472B6]/25'
+                : hasRate50 || hasOtherOt
                 ? 'bg-[#D97706]/[0.07] dark:bg-[#F59E0B]/[0.09] border-[#D97706]/25 dark:border-[#F59E0B]/25'
                 : hasNormal
                 ? 'bg-[#159B61]/[0.07] dark:bg-[#39D98A]/[0.09] border-[#159B61]/25 dark:border-[#39D98A]/25'
@@ -381,6 +401,7 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                   key={cell.dateStr}
                   type="button"
                   onClick={handleCellClick}
+                  data-calendar-cell={cell.dateStr}
                   aria-label={
                     entryCount > 0
                       ? formatTemplate(t.calendar.cellAriaWithEntries, {
@@ -392,9 +413,9 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                   aria-pressed={isSelected}
                   className={`${
                     hasCellDetailText
-                      ? 'min-h-[clamp(3.75rem,15.5vw,5.25rem)] p-[clamp(0.25rem,1.2vw,0.5rem)] justify-between'
-                      : 'min-h-[clamp(3rem,11vw,3.875rem)] p-[clamp(0.25rem,1.2vw,0.5rem)] justify-center gap-1'
-                  } w-full min-w-0 rounded-xl sm:rounded-2xl flex flex-col items-center relative transition-colors overflow-hidden ${
+                      ? 'min-h-[2.45rem] min-[390px]:min-h-[2.625rem] sm:min-h-[5rem] px-1 py-1 min-[390px]:px-1 sm:p-2 justify-between'
+                      : 'min-h-[2.375rem] min-[390px]:min-h-[2.5rem] sm:min-h-[3.875rem] px-1 py-1 sm:p-2 justify-center gap-0.5'
+                  } w-full min-w-0 rounded-xl sm:rounded-2xl flex flex-col items-stretch relative transition-colors overflow-hidden ${
                     isSelected
                       ? 'bg-[#159B61]/12 dark:bg-[#39D98A]/14 ring-2 ring-[#159B61] dark:ring-[#39D98A] text-[#17221B] dark:text-[#F4F7F5]'
                       : isToday
@@ -404,39 +425,47 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                       : 'border border-[#DFE6E1] dark:border-white/[0.05] hover:bg-[#EEF2EF]/70 dark:hover:bg-[#222925]/60 text-[#17221B] dark:text-[#F4F7F5]'
                   }`}
                 >
-                  {/* Top Day Header (never overlaps multi-entry indicator) */}
-                  <div className="w-full flex items-center justify-center relative pt-0.5">
+                  {/* Top Day Header (flex layout prevents overlap between day number and ×N indicator) */}
+                  <div className="w-full flex items-center justify-between gap-0.5 leading-none px-0.5">
                     <span
-                      className={`font-sans sm:font-mono text-[clamp(0.75rem,3.3vw,0.9375rem)] font-bold tabular-nums leading-none ${
+                      data-cell-day-num
+                      className={`font-sans sm:font-mono text-[12.5px] min-[390px]:text-[13.5px] sm:text-[15px] font-bold tabular-nums leading-none ${
                         isToday && !isSelected ? 'text-[#159B61] dark:text-[#39D98A]' : ''
                       }`}
                     >
                       {cell.dayNum}
                     </span>
-                    {entryCount > 1 && (
+                    {entryCount > 1 ? (
                       <span
+                        data-cell-multi-badge
                         dir="ltr"
-                        className="absolute end-0 top-0 font-sans text-[clamp(0.5rem,1.9vw,0.625rem)] leading-none font-bold text-[#77827B] dark:text-[#929B95] tabular-nums"
+                        className="font-sans text-[9px] min-[390px]:text-[9.5px] sm:text-[10px] leading-none font-bold text-[#77827B] dark:text-[#929B95] tabular-nums shrink-0"
                       >
                         ×{entryCount}
                       </span>
-                    )}
+                    ) : settings.dayScheduleOverrides?.[cell.dateStr] ? (
+                      <span
+                        aria-hidden="true"
+                        className="w-1.5 h-1.5 rounded-full bg-[#7C3AED] dark:bg-[#A78BFA] shrink-0"
+                      />
+                    ) : null}
                   </div>
 
                   {showEarningsInCells ? (
                     <div
-                      className={`w-full text-center leading-none flex items-center justify-center min-h-[clamp(1.25rem,4.8vw,1.5rem)] ${
+                      data-cell-metric
+                      className={`w-full text-center leading-none flex items-center justify-center mt-0.5 min-h-[0.95rem] sm:mt-1.5 sm:min-h-[1.375rem] ${
                         entryCount > 0
-                          ? 'pt-1 border-t border-black/[0.06] dark:border-white/[0.08]'
+                          ? 'pt-0.5 sm:pt-1 border-t border-black/[0.06] dark:border-white/[0.08]'
                           : ''
                       }`}
                     >
                       {entryCount === 0 ? (
-                        <span className="block h-3" />
+                        <span className="block h-2 sm:h-2.5" />
                       ) : dayEarnings !== 0 ? (
                         <span
                           dir="ltr"
-                          className={`block w-full font-sans sm:font-mono text-[clamp(0.53125rem,2.35vw,0.75rem)] font-bold tracking-[-0.03em] sm:tracking-tight tabular-nums whitespace-nowrap ${
+                          className={`block w-full font-sans sm:font-mono text-[9px] min-[390px]:text-[9.5px] sm:text-xs font-bold tracking-[-0.03em] sm:tracking-tight tabular-nums whitespace-nowrap ${
                             dayEarnings > 0
                               ? 'text-[#159B61] dark:text-[#39D98A]'
                               : 'text-red-600 dark:text-red-400'
@@ -445,42 +474,57 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                           <span className="sm:hidden">
                             {formatCalendarMobileCurrency(
                               dayEarnings,
-                              currency,
+                              dayCurrency,
                               language,
                               locale,
                               t.common.thousandSuffix
                             )}
                           </span>
                           <span className="hidden sm:inline">
-                            {formatCompactCurrency(dayEarnings, currency, language)}
+                            {formatCompactCurrency(dayEarnings, dayCurrency, language)}
                           </span>
                         </span>
                       ) : (
-                        <span className="block font-sans text-[clamp(0.5625rem,2.3vw,0.6875rem)] text-[#77827B] dark:text-[#929B95] whitespace-nowrap">
+                        <span className="block font-sans text-[9px] min-[390px]:text-[9.5px] sm:text-[11px] text-[#77827B] dark:text-[#929B95] whitespace-nowrap">
                           {hasLeave ? t.common.leave : t.common.normal}
                         </span>
                       )}
                     </div>
                   ) : showHoursInCells ? (
                     <div
-                      className={`w-full text-center leading-tight flex flex-col items-center justify-center gap-[2px] min-h-[clamp(1.375rem,5vw,1.625rem)] ${
+                      data-cell-metric
+                      className={`w-full text-center leading-tight flex flex-col items-center justify-center gap-[1.5px] sm:gap-[2px] mt-0.5 min-h-[0.95rem] sm:mt-1.5 sm:min-h-[1.375rem] ${
                         entryCount > 0
-                          ? 'pt-1 border-t border-black/[0.06] dark:border-white/[0.08]'
+                          ? 'pt-0.5 sm:pt-1 border-t border-black/[0.06] dark:border-white/[0.08]'
                           : ''
                       }`}
                     >
                       {entryCount === 0 ? (
-                        <span className="block h-3" />
-                      ) : hasRate50 || hasRate100 ? (
+                        <span className="block h-2 sm:h-2.5" />
+                      ) : hasRate50 || hasRate75 || hasRate100 || hasOtherOt ? (
                         <>
                           {hasRate50 && (
                             <span
                               title={t.calendar.rate50Title}
                               dir="ltr"
-                              className="block w-full font-sans sm:font-mono text-[clamp(0.5625rem,2.5vw,0.75rem)] font-bold tracking-[-0.02em] sm:tracking-tight text-[#D97706] dark:text-[#F59E0B] tabular-nums leading-none whitespace-nowrap"
+                              className="block w-full font-sans sm:font-mono text-[9.5px] min-[390px]:text-[10.5px] sm:text-xs font-bold tracking-[-0.02em] sm:tracking-tight text-[#D97706] dark:text-[#F59E0B] tabular-nums leading-none whitespace-nowrap"
                             >
                               {formatCompactHours(
                                 rate50Minutes,
+                                locale,
+                                t.common.minutesCompact,
+                                t.common.hoursCompact
+                              )}
+                            </span>
+                          )}
+                          {hasRate75 && (
+                            <span
+                              title={t.calendar.rate75Title}
+                              dir="ltr"
+                              className="block w-full font-sans sm:font-mono text-[9.5px] min-[390px]:text-[10.5px] sm:text-xs font-bold tracking-[-0.02em] sm:tracking-tight text-[#DB2777] dark:text-[#F472B6] tabular-nums leading-none whitespace-nowrap"
+                            >
+                              {formatCompactHours(
+                                rate75Minutes,
                                 locale,
                                 t.common.minutesCompact,
                                 t.common.hoursCompact
@@ -491,10 +535,23 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                             <span
                               title={t.calendar.rate100Title}
                               dir="ltr"
-                              className="block w-full font-sans sm:font-mono text-[clamp(0.5625rem,2.5vw,0.75rem)] font-bold tracking-[-0.02em] sm:tracking-tight text-[#7C3AED] dark:text-[#A78BFA] tabular-nums leading-none whitespace-nowrap"
+                              className="block w-full font-sans sm:font-mono text-[9.5px] min-[390px]:text-[10.5px] sm:text-xs font-bold tracking-[-0.02em] sm:tracking-tight text-[#7C3AED] dark:text-[#A78BFA] tabular-nums leading-none whitespace-nowrap"
                             >
                               {formatCompactHours(
                                 rate100Minutes,
+                                locale,
+                                t.common.minutesCompact,
+                                t.common.hoursCompact
+                              )}
+                            </span>
+                          )}
+                          {hasOtherOt && (
+                            <span
+                              dir="ltr"
+                              className="block w-full font-sans sm:font-mono text-[9px] min-[390px]:text-[10px] sm:text-xs font-bold tracking-[-0.02em] sm:tracking-tight text-[#D97706] dark:text-[#F59E0B] tabular-nums leading-none whitespace-nowrap"
+                            >
+                              {formatCompactHours(
+                                otherOvertimeMinutes,
                                 locale,
                                 t.common.minutesCompact,
                                 t.common.hoursCompact
@@ -505,7 +562,7 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                       ) : hasNormal ? (
                         <span
                           dir="ltr"
-                          className="block w-full font-sans sm:font-mono text-[clamp(0.5625rem,2.5vw,0.75rem)] font-bold tracking-[-0.02em] sm:tracking-tight text-[#159B61] dark:text-[#39D98A] tabular-nums leading-none whitespace-nowrap"
+                          className="block w-full font-sans sm:font-mono text-[9.5px] min-[390px]:text-[10.5px] sm:text-xs font-bold tracking-[-0.02em] sm:tracking-tight text-[#159B61] dark:text-[#39D98A] tabular-nums leading-none whitespace-nowrap"
                         >
                           {formatCompactHours(
                             normalMinutes,
@@ -515,20 +572,23 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                           )}
                         </span>
                       ) : hasLeave ? (
-                        <span className="block font-sans text-[clamp(0.5625rem,2.3vw,0.6875rem)] font-medium text-[#2563EB] dark:text-[#60A5FA] leading-none whitespace-nowrap">
+                        <span className="block font-sans text-[9.5px] min-[390px]:text-[10px] sm:text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA] leading-none whitespace-nowrap">
                           {t.common.leave}
                         </span>
                       ) : (
-                        <span className="block h-3" />
+                        <span className="block h-2 sm:h-2.5" />
                       )}
                     </div>
                   ) : (
-                    <div className="h-1.5 flex items-center justify-center gap-0.5">
+                    <div className="h-1.5 flex items-center justify-center gap-0.5 mt-1">
                       {hasNormal && (
                         <span className="h-1.5 w-1.5 sm:w-2.5 rounded-full bg-[#159B61] dark:bg-[#39D98A]" />
                       )}
-                      {hasRate50 && (
+                      {(hasRate50 || hasOtherOt) && (
                         <span className="h-1.5 w-1.5 sm:w-2.5 rounded-full bg-[#D97706] dark:bg-[#F59E0B]" />
+                      )}
+                      {hasRate75 && (
+                        <span className="h-1.5 w-1.5 sm:w-2.5 rounded-full bg-[#DB2777] dark:bg-[#F472B6]" />
                       )}
                       {hasRate100 && (
                         <span className="h-1.5 w-1.5 sm:w-2.5 rounded-full bg-[#7C3AED] dark:bg-[#A78BFA]" />
@@ -543,46 +603,96 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
             })}
           </div>
 
-          {/* Color Legend */}
-          <div className="mt-3.5 pt-3 border-t border-[#D7E0DA] dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#77827B] dark:text-[#929B95]">
-            <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-[#159B61] dark:bg-[#39D98A]" />
-                {t.calendar.legendNormal}
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-[#D97706] dark:bg-[#F59E0B]" />
-                {t.calendar.legend50}
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-[#7C3AED] dark:bg-[#A78BFA]" />
-                {t.calendar.legend100}
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-[#2563EB] dark:bg-[#60A5FA]" />
-                {t.calendar.legendLeave}
-              </span>
-            </div>
+          {/* Color Legend (aligned across mobile & desktop, includes %75) */}
+          <div
+            data-calendar-legend
+            className="mt-4 pt-3 border-t border-[#D7E0DA] dark:border-white/[0.06] grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-x-3 gap-y-2 sm:gap-x-5 text-[11px] text-[#77827B] dark:text-[#929B95]"
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <span className="h-2 w-2 rounded-full shrink-0 bg-[#159B61] dark:bg-[#39D98A]" />
+              <span className="truncate">{t.calendar.legendNormal}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <span className="h-2 w-2 rounded-full shrink-0 bg-[#D97706] dark:bg-[#F59E0B]" />
+              <span className="truncate">{t.calendar.legend50}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <span className="h-2 w-2 rounded-full shrink-0 bg-[#DB2777] dark:bg-[#F472B6]" />
+              <span className="truncate">{t.calendar.legend75}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <span className="h-2 w-2 rounded-full shrink-0 bg-[#7C3AED] dark:bg-[#A78BFA]" />
+              <span className="truncate">{t.calendar.legend100}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <span className="h-2 w-2 rounded-full shrink-0 bg-[#2563EB] dark:bg-[#60A5FA]" />
+              <span className="truncate">{t.calendar.legendLeave}</span>
+            </span>
           </div>
 
-          {/* Compact Selected Day Strip (mobile & desktop friendly, no clutter) */}
-          {(onSelectedDayClick || selectedDayEntries.length > 0) && (
-            <div className="mt-3 pt-3 border-t border-[#D7E0DA] dark:border-white/[0.06] space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#2A302D] dark:text-[#F5F3EE] truncate">
-                  {formatLocalizedDate(selectedDate, false, language)}
-                </span>
+          {/* Compact Selected Day Strip (mobile & desktop friendly, includes active day plan & modal trigger) */}
+          <div className="mt-3 pt-3 border-t border-[#D7E0DA] dark:border-white/[0.06] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-semibold text-[#2A302D] dark:text-[#F5F3EE] truncate">
+                    {formatLocalizedDate(selectedDate, false, language)}
+                  </span>
+                  {selectedDayPlan.isOverride && (
+                    <span className="rounded-md bg-[#7C3AED]/12 dark:bg-[#A78BFA]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#7C3AED] dark:text-[#A78BFA] shrink-0">
+                      {t.workSchedule.calendarOverrideBadge}
+                    </span>
+                  )}
+                </div>
+                <div
+                  data-testid="selected-day-plan-summary"
+                  className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#77827B] dark:text-[#929B95]"
+                >
+                  <span className="font-medium text-[#17221B] dark:text-[#F4F7F5]">
+                    {selectedDayPlan.kind === 'leave'
+                      ? t.workSchedule.calendarKindLeave
+                      : selectedDayPlan.kind === 'holiday'
+                      ? t.workSchedule.calendarKindHoliday
+                      : selectedDayPlan.kind === 'off'
+                      ? t.workSchedule.calendarNoPlan
+                      : selectedDayPlan.label || t.workSchedule.modeFixed}
+                  </span>
+                  {selectedDayPlan.isWorkday && (
+                    <span dir="ltr" className="font-mono text-[11px]">
+                      · {selectedDayPlan.startTime}–{selectedDayPlan.endTime}
+                    </span>
+                  )}
+                  {selectedDayPlan.isWorkday && selectedDayPlan.isOvernight && (
+                    <span className="inline-flex items-center gap-0.5 rounded-md bg-[#7C3AED]/12 px-1.5 py-0.5 text-[10px] font-semibold text-[#7C3AED] dark:text-[#A78BFA]">
+                      <Moon className="w-2.5 h-2.5" />
+                      <span>{t.workSchedule.overnightBadge}</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="open-day-plan-btn"
+                  onClick={() => setIsDayPlanModalOpen(true)}
+                  className="min-h-[34px] px-2.5 rounded-xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.08] text-[#17221B] dark:text-[#F4F7F5] text-xs font-semibold inline-flex items-center gap-1 hover:opacity-85 transition-opacity whitespace-nowrap"
+                >
+                  <CalendarClock className="w-3.5 h-3.5 text-[#159B61] dark:text-[#39D98A]" />
+                  <span>{t.workSchedule.calendarPlanBtn}</span>
+                </button>
                 {onSelectedDayClick && (
                   <button
                     type="button"
                     onClick={() => onSelectedDayClick(selectedDate)}
-                    className="min-h-[34px] px-3 rounded-xl bg-[#159B61]/10 dark:bg-[#39D98A]/12 text-[#159B61] dark:text-[#39D98A] text-xs font-semibold inline-flex items-center gap-1 hover:opacity-85 transition-opacity whitespace-nowrap shrink-0"
+                    className="min-h-[34px] px-3 rounded-xl bg-[#159B61]/10 dark:bg-[#39D98A]/12 text-[#159B61] dark:text-[#39D98A] text-xs font-semibold inline-flex items-center gap-1 hover:opacity-85 transition-opacity whitespace-nowrap"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>{t.common.addOvertime}</span>
                   </button>
                 )}
               </div>
+            </div>
 
               {selectedDayEntries.length > 0 && (
                 <div className="divide-y divide-[#D7E0DA] dark:divide-white/[0.06]">
@@ -616,6 +726,11 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                             <span className="text-xs font-medium text-[#17221B] dark:text-[#F4F7F5] truncate">
                               {info.label}
                             </span>
+                            {(entry.source === 'auto_overtime' || entry.source === 'auto_leave') && (
+                              <span className="shrink-0 rounded-md bg-[#159B61]/12 dark:bg-[#39D98A]/14 px-1.5 py-0.5 text-[10px] font-semibold text-[#159B61] dark:text-[#39D98A]">
+                                {t.entryModal.autoBadge}
+                              </span>
+                            )}
                             {entry.notes && (
                               <span className="text-[11px] text-[#77827B] dark:text-[#929B95] truncate">
                                 · {entry.notes}
@@ -634,7 +749,12 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                                 className={`font-semibold ${getToneTextClass(info.tone)}`}
                               >
                                 {entry.estimatedEarnings > 0 ? '+' : ''}
-                                {formatCurrency(entry.estimatedEarnings, currency, 0, language)}
+                                {formatCurrency(
+                                  entry.estimatedEarnings,
+                                  entry.currency ?? currency,
+                                  0,
+                                  language
+                                )}
                               </span>
                             )}
                           </div>
@@ -658,7 +778,6 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                 </div>
               )}
             </div>
-          )}
         </>
       ) : (
         /* Akıllı Mobil & Masaüstü Liste / Tablo Görünümü (Yatay kaydırma yok) */
@@ -756,7 +875,12 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                             {entry.estimatedEarnings !== 0 ? (
                               <span dir="ltr">
                                 {entry.estimatedEarnings > 0 ? '+' : ''}
-                                {formatCurrency(entry.estimatedEarnings, currency, 0, language)}
+                                {formatCurrency(
+                                  entry.estimatedEarnings,
+                                  entry.currency ?? currency,
+                                  0,
+                                  language
+                                )}
                               </span>
                             ) : isLeaveEntry ? (
                               t.common.leave
@@ -854,7 +978,12 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
                             {entry.estimatedEarnings !== 0 ? (
                               <span dir="ltr">
                                 {entry.estimatedEarnings > 0 ? '+' : ''}
-                                {formatCurrency(entry.estimatedEarnings, currency, 0, language)}
+                                {formatCurrency(
+                                  entry.estimatedEarnings,
+                                  entry.currency ?? currency,
+                                  0,
+                                  language
+                                )}
                               </span>
                             ) : (
                               '—'
@@ -891,6 +1020,12 @@ export const MonthlyCalendarGrid: React.FC<MonthlyCalendarGridProps> = ({
           )}
         </div>
       )}
+
+      <DayScheduleModal
+        isOpen={isDayPlanModalOpen}
+        date={selectedDate}
+        onClose={() => setIsDayPlanModalOpen(false)}
+      />
     </section>
   );
 };

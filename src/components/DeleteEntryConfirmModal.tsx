@@ -108,7 +108,12 @@ export const DeleteEntryConfirmModal: React.FC = () => {
                 }`}
               >
                 {pendingDeleteEntry.estimatedEarnings > 0 ? '+' : ''}
-                {formatCurrency(pendingDeleteEntry.estimatedEarnings, settings.currency, 0, language)}
+                {formatCurrency(
+                  pendingDeleteEntry.estimatedEarnings,
+                  pendingDeleteEntry.currency ?? settings.currency,
+                  0,
+                  language
+                )}
               </p>
             )}
           </div>

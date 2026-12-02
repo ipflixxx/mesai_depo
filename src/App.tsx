@@ -38,7 +38,9 @@ const AppContent: React.FC = () => {
           <Route path="/istatistik" element={<StatsPage />} />
           <Route path="/takvim" element={<CalendarPage />} />
           <Route path="/hesaplama" element={<CalculatorsPage />} />
+          <Route path="/hesaplama/:section" element={<CalculatorsPage />} />
           <Route path="/ayarlar" element={<SettingsPage />} />
+          <Route path="/ayarlar/:section" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

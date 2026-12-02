@@ -1,10 +1,13 @@
 package com.mesai.app;
 
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
 import android.view.Window;
@@ -12,6 +15,8 @@ import android.view.Window;
 import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+
+import java.io.OutputStream;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -351,6 +356,77 @@ public class MesaiUpdaterPlugin extends Plugin {
                 call.resolve(ret);
             } catch (Exception e) {
                 call.reject(e.getMessage() != null ? e.getMessage() : "File export failed.");
+            }
+        });
+    }
+
+    @PluginMethod
+    public void saveFileToDevice(PluginCall call) {
+        String rawFilename = call.getString("filename");
+        String mimeType = call.getString("mimeType", "application/pdf");
+        String base64Data = call.getString("base64Data");
+
+        if (rawFilename == null || rawFilename.trim().isEmpty() || base64Data == null || base64Data.isEmpty()) {
+            call.reject("Missing filename or content.");
+            return;
+        }
+
+        String safeFilename = rawFilename.replaceAll("[^a-zA-Z0-9._-]", "_");
+
+        executor.execute(() -> {
+            try {
+                byte[] data = Base64.decode(base64Data, Base64.DEFAULT);
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, safeFilename);
+                    values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MESAI");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                    Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                    Uri itemUri = getContext().getContentResolver().insert(collection, values);
+                    if (itemUri == null) {
+                        throw new IllegalStateException("Failed to create MediaStore download entry.");
+                    }
+                    try (OutputStream os = getContext().getContentResolver().openOutputStream(itemUri)) {
+                        if (os == null) {
+                            throw new IllegalStateException("Failed to open output stream for download.");
+                        }
+                        os.write(data);
+                        os.flush();
+                    }
+                    ContentValues publish = new ContentValues();
+                    publish.put(MediaStore.Downloads.IS_PENDING, 0);
+                    getContext().getContentResolver().update(itemUri, publish, null, null);
+
+                    JSObject ret = new JSObject();
+                    ret.put("saved", true);
+                    ret.put("uri", itemUri.toString());
+                    ret.put("path", "Download/MESAI/" + safeFilename);
+                    call.resolve(ret);
+                    return;
+                }
+
+                File baseDir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (baseDir == null) {
+                    baseDir = new File(getContext().getFilesDir(), "downloads");
+                }
+                if (!baseDir.exists() && !baseDir.mkdirs()) {
+                    throw new IllegalStateException("Failed to create downloads folder.");
+                }
+                File outFile = new File(baseDir, safeFilename);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(data);
+                    fos.flush();
+                }
+
+                JSObject ret = new JSObject();
+                ret.put("saved", true);
+                ret.put("path", outFile.getAbsolutePath());
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "File save failed.");
             }
         });
     }

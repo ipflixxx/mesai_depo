@@ -10,7 +10,7 @@ import {
   summarizeEntries,
 } from './calculations';
 
-async function blobToBase64(blob: Blob): Promise<string> {
+export async function blobToBase64(blob: Blob): Promise<string> {
   const buffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
   const chunkSize = 0x8000;
@@ -76,7 +76,7 @@ export function exportEntriesToCSV(
       e.calculatedDurationMinutes,
       e.overtimeDurationMinutes,
       e.estimatedEarnings.toFixed(2),
-      settings.currency,
+      e.currency ?? settings.currency,
       e.isPlanned ? t.common.planned : t.common.realized,
       e.notes,
     ]);
@@ -152,7 +152,14 @@ export function exportMonthlyPDFReport(
     .filter((e) => e.date.startsWith(monthPrefix))
     .sort((a, b) => a.date.localeCompare(b.date));
 
-  const summary = summarizeEntries(monthEntries);
+  const activeCountry = settings.country ?? 'TR';
+  const summary = summarizeEntries(
+    monthEntries.filter(
+      (e) =>
+        (!e.currency || e.currency === settings.currency) &&
+        (!e.country || e.country === activeCountry)
+    )
+  );
   const hourlyRate = calculateHourlyRate(settings);
   const estimatedTotal = settings.monthlySalary + summary.totalExtraEarnings;
   const periodTitle = formatMonthYear(year, monthZeroIndexed, activeLang);
@@ -323,7 +330,7 @@ export function exportMonthlyPDFReport(
       ctx.fillText(
         e.isPlanned
           ? t.common.planned
-          : formatCurrency(e.estimatedEarnings, settings.currency, 0, activeLang),
+          : formatCurrency(e.estimatedEarnings, e.currency ?? settings.currency, 0, activeLang),
         width - 90,
         rowY + 30
       );
@@ -351,7 +358,7 @@ export function exportMonthlyPDFReport(
   triggerDownload(pdfBlob, `mesai-report-${monthPrefix}.pdf`);
 }
 
-function wrapJpegInPdf(jpegBytes: Uint8Array, imgW: number, imgH: number): Blob {
+export function wrapJpegInPdf(jpegBytes: Uint8Array, imgW: number, imgH: number): Blob {
   // A4 points: 595.28 x 841.89
   const pageW = 595.28;
   const pageH = 841.89;

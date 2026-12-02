@@ -21,9 +21,15 @@ public class MesaiBootReceiver extends BroadcastReceiver {
                 || Intent.ACTION_TIME_CHANGED.equals(action)
                 || Intent.ACTION_TIMEZONE_CHANGED.equals(action)
                 || exactAlarmChanged) {
+            if (Intent.ACTION_BOOT_COMPLETED.equals(action)
+                    || "android.intent.action.QUICKBOOT_POWERON".equals(action)
+                    || "com.htc.intent.action.QUICKBOOT_POWERON".equals(action)) {
+                MesaiAutoTrackPrefs.recordBoot(context);
+            }
             if (MesaiAlarmPrefs.isEnabled(context)) {
                 MesaiAlarmScheduler.rescheduleNextAlarm(context);
             }
+            MesaiAutoTrackEngine.rearmAll(context);
         }
     }
 }
