@@ -1,8 +1,6 @@
 import { AppLanguage, formatTemplate, getLanguageMeta, getTranslations } from '../i18n';
 import { isOfficialHoliday } from '../services/holidayService';
 import {
-  AutoLeaveSettings,
-  AutoOvertimeSettings,
   CalculationPreview,
   CountryCode,
   CurrencyCode,
@@ -14,12 +12,8 @@ import {
   WorkEntry,
   WorkEntryInput,
   WorkType,
-  WorkplaceSettings,
 } from '../types/mesai';
-import {
-  getShiftWindowMillisForDate,
-  resolvePlannedScheduleForDate,
-} from './workSchedule';
+import { resolvePlannedScheduleForDate } from './workSchedule';
 
 export const WORK_TYPE_LABELS: Record<WorkType, string> = {
   normal: 'Normal mesai',
@@ -48,25 +42,6 @@ export const DEFAULT_OVERTIME_RATES: OvertimeRateSettings = {
   holiday: 100,
 };
 
-export const DEFAULT_WORKPLACE: WorkplaceSettings = {
-  name: '',
-  latitude: null,
-  longitude: null,
-  radiusMeters: 200,
-};
-
-export const DEFAULT_AUTO_OVERTIME: AutoOvertimeSettings = {
-  enabled: false,
-  graceMinutes: 15,
-  notifyOnStart: true,
-  notifyOnComplete: true,
-};
-
-export const DEFAULT_AUTO_LEAVE: AutoLeaveSettings = {
-  enabled: false,
-  promptOnUncertain: true,
-};
-
 export const DEFAULT_SETTINGS: UserSettings = {
   userName: '',
   monthlySalary: 0,
@@ -91,9 +66,6 @@ export const DEFAULT_SETTINGS: UserSettings = {
     daysOfWeek: [1, 2, 3, 4, 5],
   },
   overtimeRates: { ...DEFAULT_OVERTIME_RATES },
-  workplace: { ...DEFAULT_WORKPLACE },
-  autoOvertime: { ...DEFAULT_AUTO_OVERTIME },
-  autoLeave: { ...DEFAULT_AUTO_LEAVE },
 };
 
 export function getTodayDateString(): string {
@@ -908,155 +880,5 @@ export function summarizeOvertimeByRate(
   }
 
   return Array.from(map.values()).sort((a, b) => a.ratePercent - b.ratePercent);
-}
-
-/**
- * Computes clean start/end HH:mm and net minutes for a verified automatic overtime session.
- * IMPORTANT: `verifiedExitMillis` MUST be the real exit timestamp BEFORE any exit grace wait,
- * so the 15-minute verification delay is strictly excluded from worked overtime.
- */
-export function computeAutoOvertimeSession(params: {
-  date: string;
-  startMillis: number;
-  verifiedExitMillis: number;
-  settings: UserSettings;
-  existingEntries: WorkEntry[];
-}): { valid: boolean; reason?: string; input?: WorkEntryInput } {
-  const { date, startMillis, verifiedExitMillis, settings, existingEntries } = params;
-
-  const alreadyHasAuto = existingEntries.some(
-    (e) => e.date === date && e.source === 'auto_overtime'
-  );
-  if (alreadyHasAuto) {
-    return { valid: false, reason: 'already_recorded_today' };
-  }
-
-  const plan = resolvePlannedScheduleForDate(date, settings);
-  if (plan.kind === 'leave') {
-    return { valid: false, reason: 'on_leave' };
-  }
-
-  let effectiveStartMillis = startMillis;
-  if (plan.isWorkday) {
-    const { shiftEndMillis } = getShiftWindowMillisForDate(date, plan.startTime, plan.endTime);
-    if (verifiedExitMillis <= shiftEndMillis) {
-      return { valid: false, reason: 'before_shift_end' };
-    }
-    effectiveStartMillis = Math.max(startMillis, shiftEndMillis);
-  }
-
-  const diffMs = verifiedExitMillis - effectiveStartMillis;
-  const durationMinutes = Math.floor(diffMs / 60000);
-  if (durationMinutes < 1) {
-    return { valid: false, reason: 'duration_too_short' };
-  }
-
-  const startDt = new Date(effectiveStartMillis);
-  const exitDt = new Date(verifiedExitMillis);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const startTime = `${pad(startDt.getHours())}:${pad(startDt.getMinutes())}`;
-  const endTime = `${pad(exitDt.getHours())}:${pad(exitDt.getMinutes())}`;
-
-  const { category, ratePercent } = getConfiguredRateForDate(date, settings);
-  const workType: WorkType =
-    category === 'holiday'
-      ? 'holiday'
-      : category === 'saturday' || category === 'sunday'
-      ? 'weekend'
-      : 'overtime';
-
-  return {
-    valid: true,
-    input: {
-      date,
-      startTime,
-      endTime,
-      breakMinutes: 0,
-      workType,
-      overtimeRatePercent: ratePercent,
-      overtimeCategory: category,
-      source: 'auto_overtime',
-      autoVerifiedExitAt: exitDt.toISOString(),
-      manualDurationMinutes: Math.min(1440, durationMinutes),
-      notes: '',
-    },
-  };
-}
-
-export type AutoLeaveEvaluation =
-  | { action: 'none'; reason: string }
-  | { action: 'create_leave'; date: string }
-  | {
-      action: 'prompt_uncertain';
-      date: string;
-      reason: 'permission_missing' | 'gps_unavailable' | 'device_rebooted' | 'tracking_uncertain';
-    };
-
-/**
- * Strict false-positive-safe evaluator for end-of-day automatic leave creation.
- * Never creates an automatic leave unless:
- * - autoLeave.enabled is true
- * - date is a configured workday and NOT an official public holiday
- * - date has no existing entries yet
- * - verifiedWorkplacePresence is false
- * - device reliability is verified (permission granted, GPS available, no shift-window reboot)
- */
-export function evaluateAutoLeaveForDay(params: {
-  date: string;
-  settings: UserSettings;
-  existingEntries: WorkEntry[];
-  verifiedWorkplacePresence: boolean;
-  locationPermissionGranted: boolean;
-  gpsAvailable: boolean;
-  deviceRebootedDuringShift: boolean;
-  trackingArmedBeforeShift: boolean;
-}): AutoLeaveEvaluation {
-  const {
-    date,
-    settings,
-    existingEntries,
-    verifiedWorkplacePresence,
-    locationPermissionGranted,
-    gpsAvailable,
-    deviceRebootedDuringShift,
-    trackingArmedBeforeShift,
-  } = params;
-
-  if (!settings.autoLeave?.enabled) {
-    return { action: 'none', reason: 'disabled' };
-  }
-
-  if (existingEntries.some((e) => e.date === date)) {
-    return { action: 'none', reason: 'entry_exists' };
-  }
-
-  const plannedDay = resolvePlannedScheduleForDate(date, settings);
-  if (!plannedDay.isWorkday) {
-    return { action: 'none', reason: 'not_workday' };
-  }
-
-  const country = settings.country ?? 'TR';
-  if (isOfficialHoliday(date, country)) {
-    return { action: 'none', reason: 'official_holiday' };
-  }
-
-  if (verifiedWorkplacePresence) {
-    return { action: 'none', reason: 'presence_verified' };
-  }
-
-  if (!locationPermissionGranted) {
-    return { action: 'prompt_uncertain', date, reason: 'permission_missing' };
-  }
-  if (!gpsAvailable) {
-    return { action: 'prompt_uncertain', date, reason: 'gps_unavailable' };
-  }
-  if (deviceRebootedDuringShift) {
-    return { action: 'prompt_uncertain', date, reason: 'device_rebooted' };
-  }
-  if (!trackingArmedBeforeShift) {
-    return { action: 'prompt_uncertain', date, reason: 'tracking_uncertain' };
-  }
-
-  return { action: 'create_leave', date };
 }
 

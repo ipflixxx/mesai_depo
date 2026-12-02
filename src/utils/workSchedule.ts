@@ -28,18 +28,6 @@ export interface ResolvedDaySchedule {
   note?: string;
 }
 
-export interface NativeScheduleWindow {
-  date: string;
-  isWorkday: boolean;
-  isOverride: boolean;
-  startTime: string;
-  endTime: string;
-  startMin: number;
-  endMin: number;
-  breakMinutes: number;
-  isOvernight: boolean;
-}
-
 export interface ActiveShiftTimestampResolution {
   nowDate: string;
   anchorDate: string | null;
@@ -774,31 +762,3 @@ export function resolveScheduledShiftWindowAtTimestamp(
   };
 }
 
-/**
- * Generates resolved schedule windows covering [anchor - daysBefore .. anchor + daysAfter]
- * for native Android background geofence/alarm scheduling.
- */
-export function buildNativeScheduleWindows(
-  settings: UserSettings,
-  centerDateStr = formatLocalDateFromMillis(Date.now()),
-  daysBefore = 2,
-  daysAfter = 35
-): NativeScheduleWindow[] {
-  const out: NativeScheduleWindow[] = [];
-  for (let offset = -daysBefore; offset <= daysAfter; offset++) {
-    const d = addDaysToIsoDate(centerDateStr, offset);
-    const plan = resolvePlannedScheduleForDate(d, settings);
-    out.push({
-      date: d,
-      isWorkday: plan.isWorkday,
-      isOverride: plan.isOverride,
-      startTime: plan.startTime,
-      endTime: plan.endTime,
-      startMin: parseTimeMinutesSafe(plan.startTime),
-      endMin: parseTimeMinutesSafe(plan.endTime),
-      breakMinutes: plan.breakMinutes,
-      isOvernight: plan.isOvernight,
-    });
-  }
-  return out;
-}

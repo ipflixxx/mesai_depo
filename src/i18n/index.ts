@@ -47,7 +47,6 @@ function mergeLocale(
       ...base.settingsMenu,
       ...ext.settingsMenuExtra,
     },
-    autoTrack: ext.autoTrack,
     overtimePricing: ext.overtimePricing,
     payroll: ext.payroll,
     workSchedule: ext.workSchedule,

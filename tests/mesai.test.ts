@@ -23,12 +23,11 @@ import { UserSettings, WorkEntry } from '../src/types/mesai';
 import {
   calculateEntryPreview,
   calculateHourlyRate,
-  computeAutoOvertimeSession,
   DEFAULT_OVERTIME_RATES,
   DEFAULT_SETTINGS,
-  evaluateAutoLeaveForDay,
   filterEntriesForActiveProfile,
   getConfiguredRateForDate,
+  getEffectiveWorkdays,
   getTodayDateString,
   getWeekStartKey,
   recalculateAllEntries,
@@ -37,7 +36,6 @@ import {
   summarizeOvertimeByRate,
 } from '../src/utils/calculations';
 import {
-  buildNativeScheduleWindows,
   computeNetShiftMinutes,
   createDefaultWorkSchedule,
   normalizeWorkScheduleSettings,
@@ -109,10 +107,10 @@ test('AdMob configuration and frequency preserve production IDs, test mode, and 
   assert.equal(persisted.successfulSaveCount, 6);
 });
 
-test('Version constants match 1.0.12 (10012) and com.mesai.app', () => {
+test('Version constants match 1.0.14 (10014) and com.mesai.app', () => {
   assert.equal(APP_ID, 'com.mesai.app');
-  assert.equal(APP_VERSION_NAME, '1.0.12');
-  assert.equal(APP_VERSION_CODE, 10012);
+  assert.equal(APP_VERSION_NAME, '1.0.14');
+  assert.equal(APP_VERSION_CODE, 10014);
 });
 
 test('Turkey 2026 tax calculator preserves statutory SGK, stamp exemption, and min-wage exemption', () => {
@@ -619,195 +617,6 @@ test('holidayService detects TR fixed & religious holidays as well as DE/GB/US h
   assert.equal(isOfficialHoliday('2026-10-03', 'DE'), true);
   assert.equal(isOfficialHoliday('2026-07-04', 'US'), true);
   assert.equal(isOfficialHoliday('2026-12-26', 'GB'), true);
-});
-
-test('computeAutoOvertimeSession uses pre-wait verifiedExitMillis, limits 1 per day, and rejects <1m', () => {
-  const settings: UserSettings = { ...DEFAULT_SETTINGS, country: 'TR', onboardingCompleted: true };
-  // Use UTC/local date constructor to avoid timezone drift on string hours
-  const startDt = new Date(2026, 3, 8, 18, 0, 0, 0);
-  const verifiedExitDt = new Date(2026, 3, 8, 20, 0, 0, 0);
-
-  const session = computeAutoOvertimeSession({
-    date: '2026-04-08',
-    startMillis: startDt.getTime(),
-    verifiedExitMillis: verifiedExitDt.getTime(),
-    settings,
-    existingEntries: [],
-  });
-
-  assert.equal(session.valid, true);
-  assert.equal(session.input?.startTime, '18:00');
-  assert.equal(session.input?.endTime, '20:00');
-  assert.equal(session.input?.manualDurationMinutes, 120);
-  assert.equal(session.input?.source, 'auto_overtime');
-  assert.equal(session.input?.overtimeRatePercent, 50);
-
-  // Max 1 automatic overtime entry per day
-  const duplicate = computeAutoOvertimeSession({
-    date: '2026-04-08',
-    startMillis: startDt.getTime(),
-    verifiedExitMillis: verifiedExitDt.getTime(),
-    settings,
-    existingEntries: [
-      {
-        id: 'existing-auto',
-        date: '2026-04-08',
-        startTime: '18:00',
-        endTime: '19:00',
-        breakMinutes: 0,
-        workType: 'overtime',
-        source: 'auto_overtime',
-        notes: '',
-        calculatedDurationMinutes: 60,
-        overtimeDurationMinutes: 60,
-        estimatedEarnings: 100,
-        isPlanned: false,
-        createdAt: '2026-04-08T19:00:00Z',
-        updatedAt: '2026-04-08T19:00:00Z',
-      },
-    ],
-  });
-  assert.equal(duplicate.valid, false);
-  assert.equal(duplicate.reason, 'already_recorded_today');
-
-  // Duration < 1 min rejected
-  const apr9StartDt = new Date(2026, 3, 9, 18, 0, 0, 0);
-  const tooShort = computeAutoOvertimeSession({
-    date: '2026-04-09',
-    startMillis: apr9StartDt.getTime(),
-    verifiedExitMillis: apr9StartDt.getTime() + 30_000,
-    settings,
-    existingEntries: [],
-  });
-  assert.equal(tooShort.valid, false);
-  assert.equal(tooShort.reason, 'duration_too_short');
-});
-
-test('evaluateAutoLeaveForDay enforces holiday, workday, presence, and reliability safeguards', () => {
-  const settings: UserSettings = {
-    ...DEFAULT_SETTINGS,
-    country: 'TR',
-    weeklyWorkDays: 5,
-    autoLeave: { enabled: true, promptOnUncertain: true },
-    alarm: { ...DEFAULT_SETTINGS.alarm!, daysOfWeek: [1, 2, 3, 4, 5] },
-  };
-
-  // Non-workday (Saturday 2026-04-11)
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-11',
-      settings,
-      existingEntries: [],
-      verifiedWorkplacePresence: false,
-      locationPermissionGranted: true,
-      gpsAvailable: true,
-      deviceRebootedDuringShift: false,
-      trackingArmedBeforeShift: true,
-    }),
-    { action: 'none', reason: 'not_workday' }
-  );
-
-  // Official holiday (Thursday 2026-04-23)
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-23',
-      settings,
-      existingEntries: [],
-      verifiedWorkplacePresence: false,
-      locationPermissionGranted: true,
-      gpsAvailable: true,
-      deviceRebootedDuringShift: false,
-      trackingArmedBeforeShift: true,
-    }),
-    { action: 'none', reason: 'official_holiday' }
-  );
-
-  // Verified workplace presence (even after lunch break exit)
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-08',
-      settings,
-      existingEntries: [],
-      verifiedWorkplacePresence: true,
-      locationPermissionGranted: true,
-      gpsAvailable: true,
-      deviceRebootedDuringShift: false,
-      trackingArmedBeforeShift: true,
-    }),
-    { action: 'none', reason: 'presence_verified' }
-  );
-
-  // Reboot/GPS/permission loss -> prompt_uncertain instead of false auto leave
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-08',
-      settings,
-      existingEntries: [],
-      verifiedWorkplacePresence: false,
-      locationPermissionGranted: true,
-      gpsAvailable: true,
-      deviceRebootedDuringShift: true,
-      trackingArmedBeforeShift: true,
-    }),
-    { action: 'prompt_uncertain', date: '2026-04-08', reason: 'device_rebooted' }
-  );
-
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-08',
-      settings,
-      existingEntries: [],
-      verifiedWorkplacePresence: false,
-      locationPermissionGranted: false,
-      gpsAvailable: true,
-      deviceRebootedDuringShift: false,
-      trackingArmedBeforeShift: true,
-    }),
-    { action: 'prompt_uncertain', date: '2026-04-08', reason: 'permission_missing' }
-  );
-
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-08',
-      settings,
-      existingEntries: [],
-      verifiedWorkplacePresence: false,
-      locationPermissionGranted: true,
-      gpsAvailable: false,
-      deviceRebootedDuringShift: false,
-      trackingArmedBeforeShift: true,
-    }),
-    { action: 'prompt_uncertain', date: '2026-04-08', reason: 'gps_unavailable' }
-  );
-
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-08',
-      settings,
-      existingEntries: [],
-      verifiedWorkplacePresence: false,
-      locationPermissionGranted: true,
-      gpsAvailable: true,
-      deviceRebootedDuringShift: false,
-      trackingArmedBeforeShift: false,
-    }),
-    { action: 'prompt_uncertain', date: '2026-04-08', reason: 'tracking_uncertain' }
-  );
-
-  // All verified & absent on normal workday -> create_leave
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-08',
-      settings,
-      existingEntries: [],
-      verifiedWorkplacePresence: false,
-      locationPermissionGranted: true,
-      gpsAvailable: true,
-      deviceRebootedDuringShift: false,
-      trackingArmedBeforeShift: true,
-    }),
-    { action: 'create_leave', date: '2026-04-08' }
-  );
 });
 
 test('buildPayrollReport computes real TR deductions when salary > 0 and returns null deductions when unavailable', () => {
@@ -1663,66 +1472,31 @@ test('Overnight shift window never ends overtime prematurely before 06:00 and an
   assert.equal(at0615.shiftInProgress, false);
   assert.equal(at0615.shiftEnded, true);
 
-  // Exited at 05:30 before 06:00 end -> rejected ('before_shift_end')
-  const premature = computeAutoOvertimeSession({
-    date: '2026-04-08',
-    startMillis: new Date(2026, 3, 8, 22, 0, 0, 0).getTime(),
-    verifiedExitMillis: new Date(2026, 3, 9, 5, 30, 0, 0).getTime(),
+  // Manual overtime on overnight shift calculates earnings and duration accurately
+  const manualOvernight = calculateEntryPreview(
+    {
+      date: '2026-04-08',
+      startTime: '06:00',
+      endTime: '08:00',
+      breakMinutes: 0,
+      workType: 'overtime',
+      overtimeRatePercent: 50,
+      notes: '',
+    },
     settings,
-    existingEntries: [],
-  });
-  assert.equal(premature.valid, false);
-  assert.equal(premature.reason, 'before_shift_end');
-
-  // Stayed from 22:00 until 08:00 -> ONLY post-06:00 (2h = 120m) counts, anchored to 2026-04-08
-  // Even if user already logged a manual overtime entry on 2026-04-08, auto_overtime coexists
-  const validOvernightOt = computeAutoOvertimeSession({
-    date: '2026-04-08',
-    startMillis: new Date(2026, 3, 8, 22, 0, 0, 0).getTime(),
-    verifiedExitMillis: new Date(2026, 3, 9, 8, 0, 0, 0).getTime(),
-    settings,
-    existingEntries: [
-      {
-        id: 'manual-1',
-        date: '2026-04-08',
-        startTime: '20:00',
-        endTime: '21:00',
-        breakMinutes: 0,
-        workType: 'overtime',
-        source: 'manual',
-        notes: '',
-        calculatedDurationMinutes: 60,
-        overtimeDurationMinutes: 60,
-        estimatedEarnings: 250,
-        isPlanned: false,
-        createdAt: '2026-04-08T20:00:00Z',
-        updatedAt: '2026-04-08T21:00:00Z',
-      },
-    ],
-  });
-  assert.equal(validOvernightOt.valid, true);
-  assert.equal(validOvernightOt.input?.date, '2026-04-08');
-  assert.equal(validOvernightOt.input?.startTime, '06:00');
-  assert.equal(validOvernightOt.input?.endTime, '08:00');
-  assert.equal(validOvernightOt.input?.manualDurationMinutes, 120);
-
-  // Native schedule windows include yesterday & today accurately
-  const nativeWindows = buildNativeScheduleWindows(settings, '2026-04-09', 1, 2);
-  const wApr08 = nativeWindows.find((w) => w.date === '2026-04-08');
-  assert.ok(wApr08);
-  assert.equal(wApr08.isWorkday, true);
-  assert.equal(wApr08.isOvernight, true);
-  assert.equal(wApr08.startMin, 22 * 60);
-  assert.equal(wApr08.endMin, 6 * 60);
+    []
+  );
+  assert.equal(manualOvernight.isValid, true);
+  assert.equal(manualOvernight.overtimeMinutes, 120);
+  assert.ok(manualOvernight.estimatedEarnings > 0);
 });
 
-test('Flexible schedule, auto-leave override guard, and historical entry preservation', () => {
+test('Flexible schedule, calendar day override, and legacy storage stripping preserve existing data', () => {
   const baseWs = createDefaultWorkSchedule();
   const flexSettings: UserSettings = {
     ...DEFAULT_SETTINGS,
     country: 'TR',
     monthlySalary: 30000,
-    autoLeave: { enabled: true, promptOnUncertain: true },
     workSchedule: {
       ...baseWs,
       mode: 'flexible',
@@ -1744,35 +1518,36 @@ test('Flexible schedule, auto-leave override guard, and historical entry preserv
     },
   };
 
-  // Wednesday 2026-04-08 is disabled in flexible mode -> no auto leave
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-08',
-      settings: flexSettings,
-      existingEntries: [],
-      verifiedWorkplacePresence: false,
-      locationPermissionGranted: true,
-      gpsAvailable: true,
-      deviceRebootedDuringShift: false,
-      trackingArmedBeforeShift: true,
-    }),
-    { action: 'none', reason: 'not_workday' }
-  );
+  // Wednesday 2026-04-08 is disabled in flexible mode
+  const wedPlan = resolvePlannedScheduleForDate('2026-04-08', flexSettings);
+  assert.equal(wedPlan.isWorkday, false);
+  assert.equal(wedPlan.kind, 'off');
 
-  // Thursday 2026-04-09 has holiday override -> no auto leave
-  assert.deepEqual(
-    evaluateAutoLeaveForDay({
-      date: '2026-04-09',
-      settings: flexSettings,
-      existingEntries: [],
-      verifiedWorkplacePresence: false,
-      locationPermissionGranted: true,
-      gpsAvailable: true,
-      deviceRebootedDuringShift: false,
-      trackingArmedBeforeShift: true,
+  // Thursday 2026-04-09 has holiday override
+  const thuPlan = resolvePlannedScheduleForDate('2026-04-09', flexSettings);
+  assert.equal(thuPlan.isWorkday, false);
+  assert.equal(thuPlan.kind, 'holiday');
+  assert.deepEqual(getEffectiveWorkdays(flexSettings), [1, 2, 4, 5]);
+
+  // Backward compatibility: legacy user with removed autoTrack fields loads cleanly without losing salary/schedule
+  installMockWindowStorage({
+    mesai_user_settings_v1: JSON.stringify({
+      userName: 'Ahmet',
+      monthlySalary: 42000,
+      currency: 'TRY',
+      country: 'TR',
+      onboardingCompleted: true,
+      workplace: { name: 'Fabrika', latitude: 41.0, longitude: 29.0, radiusMeters: 300 },
+      autoOvertime: { enabled: true, graceMinutes: 15, notifyOnStart: true, notifyOnComplete: true },
+      autoLeave: { enabled: true, promptOnUncertain: true },
     }),
-    { action: 'none', reason: 'not_workday' }
-  );
+  });
+  const loaded = loadSettingsSync() as UserSettings & Record<string, unknown>;
+  assert.equal(loaded.userName, 'Ahmet');
+  assert.equal(loaded.monthlySalary, 42000);
+  assert.equal('workplace' in loaded, false);
+  assert.equal('autoOvertime' in loaded, false);
+  assert.equal('autoLeave' in loaded, false);
 
   // Backward compatibility: legacy user without workSchedule migrates cleanly
   const migratedWs = normalizeWorkScheduleSettings(undefined, {

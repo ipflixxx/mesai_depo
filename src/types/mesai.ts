@@ -72,46 +72,6 @@ export interface OvertimeRateSettings {
   holiday: number; // % (default 100)
 }
 
-export interface WorkplaceSettings {
-  name: string;
-  latitude: number | null;
-  longitude: number | null;
-  radiusMeters: number; // default 200
-}
-
-export interface AutoOvertimeSettings {
-  enabled: boolean;
-  graceMinutes: number; // default 15
-  notifyOnStart: boolean;
-  notifyOnComplete: boolean;
-}
-
-export interface AutoLeaveSettings {
-  enabled: boolean;
-  promptOnUncertain: boolean;
-}
-
-export interface PendingLeaveConfirmation {
-  id: string;
-  date: string; // YYYY-MM-DD
-  reason: 'permission_missing' | 'gps_unavailable' | 'device_rebooted' | 'tracking_uncertain';
-  detectedAt: string;
-}
-
-export interface AutoTrackingNativeStatus {
-  isNativeAndroid: boolean;
-  foregroundLocationGranted: boolean;
-  backgroundLocationGranted: boolean;
-  notificationsGranted: boolean;
-  batteryOptimizationIgnored: boolean;
-  geofenceRegistered: boolean;
-  isInsideWorkplace: boolean;
-  activeSessionDate: string | null;
-  activeSessionStartMillis: number | null;
-  tentativeExitMillis: number | null;
-  lastError?: string | null;
-}
-
 export interface PayrollLineItem {
   key: string;
   label: string;
@@ -256,9 +216,6 @@ export interface UserSettings {
   language?: AppLanguage;
   alarm?: MesaiAlarmSettings;
   overtimeRates?: OvertimeRateSettings;
-  workplace?: WorkplaceSettings;
-  autoOvertime?: AutoOvertimeSettings;
-  autoLeave?: AutoLeaveSettings;
   workSchedule?: WorkScheduleSettings;
   dayScheduleOverrides?: Record<string, DayScheduleOverride>;
 }
@@ -299,7 +256,6 @@ export interface WorkEntryInput {
   overtimeRatePercent?: number;
   overtimeCategory?: OvertimeCategory;
   source?: WorkEntrySource;
-  autoVerifiedExitAt?: string;
   manualDurationMinutes?: number;
   notes: string;
 }

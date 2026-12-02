@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Banknote,
   Bell,
-  CalendarCheck2,
   CalendarClock,
   Check,
   ChevronRight,
@@ -20,7 +19,6 @@ import {
   MapPin,
   Megaphone,
   Moon,
-  Navigation,
   Palette,
   Percent,
   Receipt,
@@ -35,8 +33,6 @@ import {
   Wallet,
 } from 'lucide-react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
-import { AutoLeaveSettingsSection } from '../components/AutoLeaveSettingsSection';
-import { AutoOvertimeSettingsSection } from '../components/AutoOvertimeSettingsSection';
 import { CountryTaxParamsForm } from '../components/CountryTaxParamsForm';
 import { MesaiAlarmSection } from '../components/MesaiAlarmSection';
 import { MesaiWordmark } from '../components/MesaiWordmark';
@@ -74,8 +70,6 @@ type SettingsSectionKey =
   | 'dil'
   | 'calisma-duzeni'
   | 'alarm'
-  | 'otomatik-mesai'
-  | 'otomatik-izin'
   | 'maas'
   | 'ucretlendirme'
   | 'bordro'
@@ -87,8 +81,6 @@ const VALID_SECTIONS: ReadonlySet<string> = new Set<SettingsSectionKey>([
   'dil',
   'calisma-duzeni',
   'alarm',
-  'otomatik-mesai',
-  'otomatik-izin',
   'maas',
   'ucretlendirme',
   'bordro',
@@ -403,24 +395,6 @@ export const SettingsPage: React.FC = () => {
       icon: Bell,
     },
     {
-      id: 'otomatik-mesai',
-      title: t.settingsMenu.autoOvertimeTitle,
-      subtitle: settings.autoOvertime?.enabled
-        ? settings.workplace?.name?.trim()
-          ? `${t.autoTrack.statusActive} · ${settings.workplace.name.trim()}`
-          : t.autoTrack.statusActive
-        : t.settingsMenu.autoOvertimeSubtitle,
-      icon: Navigation,
-    },
-    {
-      id: 'otomatik-izin',
-      title: t.settingsMenu.autoLeaveTitle,
-      subtitle: settings.autoLeave?.enabled
-        ? t.autoTrack.statusActive
-        : t.settingsMenu.autoLeaveSubtitle,
-      icon: CalendarCheck2,
-    },
-    {
       id: 'maas',
       title: t.settingsMenu.salaryTitle,
       subtitle:
@@ -540,14 +514,6 @@ export const SettingsPage: React.FC = () => {
     alarm: {
       title: t.settingsMenu.alarmTitle,
       subtitle: t.settingsMenu.alarmSubtitle,
-    },
-    'otomatik-mesai': {
-      title: t.settingsMenu.autoOvertimeTitle,
-      subtitle: t.settingsMenu.autoOvertimeSubtitle,
-    },
-    'otomatik-izin': {
-      title: t.settingsMenu.autoLeaveTitle,
-      subtitle: t.settingsMenu.autoLeaveSubtitle,
     },
     maas: {
       title: t.settingsMenu.salaryTitle,
@@ -785,16 +751,6 @@ export const SettingsPage: React.FC = () => {
       {/* 3. ALARM ALT SAYFASI                                                 */}
       {/* =================================================================== */}
       {activeSection === 'alarm' && <MesaiAlarmSection />}
-
-      {/* =================================================================== */}
-      {/* 4. OTOMATİK MESAİ ALT SAYFASI                                        */}
-      {/* =================================================================== */}
-      {activeSection === 'otomatik-mesai' && <AutoOvertimeSettingsSection />}
-
-      {/* =================================================================== */}
-      {/* 5. OTOMATİK İZİN ALT SAYFASI                                         */}
-      {/* =================================================================== */}
-      {activeSection === 'otomatik-izin' && <AutoLeaveSettingsSection />}
 
       {/* =================================================================== */}
       {/* 6. MAAŞ BİLGİLERİ ALT SAYFASI                                        */}

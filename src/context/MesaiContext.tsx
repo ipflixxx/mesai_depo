@@ -17,17 +17,8 @@ import {
   syncNativeRecordedDates,
 } from '../native/mesaiAlarm';
 import {
-  buildDefaultAutoTrackStatus,
-  getNativeAutoTrackStatus,
-  MesaiAutoTrack,
-  NativeAutoTrackPendingEvent,
-  syncNativeAutoTrackConfig,
-} from '../native/mesaiAutoTrack';
-import { isNativeAndroidPlatform } from '../native/mesaiUpdater';
-import {
   loadEntriesSync,
   loadPayrollHistorySync,
-  loadPendingLeaveConfirmationsSync,
   loadSettingsSync,
   storageService,
 } from '../services/storageService';
@@ -35,11 +26,9 @@ import { CountryManager } from '../country/CountryManager';
 import { CurrencyManager } from '../country/CurrencyManager';
 import { adService } from '../services/adService';
 import {
-  AutoTrackingNativeStatus,
   CountryCode,
   CountrySettings,
   PayrollRecord,
-  PendingLeaveConfirmation,
   UserSettings,
   WorkEntry,
   WorkEntryInput,
@@ -47,7 +36,6 @@ import {
 import { AppRuntimeInfo, UpdateCheckResult } from '../types/update';
 import {
   calculateHourlyRate,
-  computeAutoOvertimeSession,
   DEFAULT_SETTINGS,
   detectOvertimeCategoryForDate,
   getTodayDateString,
@@ -58,7 +46,6 @@ import {
 import {
   normalizeDayScheduleOverrides,
   normalizeWorkScheduleSettings,
-  resolvePlannedScheduleForDate,
 } from '../utils/workSchedule';
 
 interface EntryModalState {
@@ -106,12 +93,6 @@ interface MesaiContextValue {
   payrollHistory: PayrollRecord[];
   addPayrollRecord: (record: PayrollRecord) => Promise<void>;
   deletePayrollRecord: (id: string) => Promise<void>;
-  pendingLeaveConfirmations: PendingLeaveConfirmation[];
-  confirmPendingLeave: (id: string, workType: 'paid_leave' | 'unpaid_leave') => Promise<void>;
-  dismissPendingLeave: (id: string) => Promise<void>;
-  autoTrackStatus: AutoTrackingNativeStatus;
-  refreshAutoTrackStatus: () => Promise<AutoTrackingNativeStatus>;
-  clearActiveAutoOvertime: () => Promise<void>;
 }
 
 const MesaiContext = createContext<MesaiContextValue | null>(null);
@@ -121,12 +102,6 @@ export const MesaiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [entries, setEntries] = useState<WorkEntry[]>(() => loadEntriesSync());
   const [payrollHistory, setPayrollHistory] = useState<PayrollRecord[]>(() =>
     loadPayrollHistorySync()
-  );
-  const [pendingLeaveConfirmations, setPendingLeaveConfirmations] = useState<
-    PendingLeaveConfirmation[]
-  >(() => loadPendingLeaveConfirmationsSync());
-  const [autoTrackStatus, setAutoTrackStatus] = useState<AutoTrackingNativeStatus>(() =>
-    buildDefaultAutoTrackStatus()
   );
   const [isHydrating, setIsHydrating] = useState(true);
   const [modalState, setModalState] = useState<EntryModalState>({
@@ -171,15 +146,13 @@ export const MesaiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     Promise.all([
       storageService.loadInitial(),
       storageService.loadPayrollHistory(),
-      storageService.loadPendingLeaveConfirmations(),
     ])
-      .then(([{ settings: loadedSettings, entries: loadedEntries }, loadedPayroll, loadedPending]) => {
+      .then(([{ settings: loadedSettings, entries: loadedEntries }, loadedPayroll]) => {
         if (!active) return;
         setSettings(loadedSettings);
         const synced = recalculateAllEntries(loadedEntries, loadedSettings);
         setEntries(synced);
         setPayrollHistory(loadedPayroll);
-        setPendingLeaveConfirmations(loadedPending);
       })
       .finally(() => {
         if (active) setIsHydrating(false);
@@ -190,7 +163,6 @@ export const MesaiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, []);
 
   const lastSyncedAlarmSignatureRef = useRef<string>('');
-  const lastSyncedAutoTrackSignatureRef = useRef<string>('');
 
   useEffect(() => {
     if (isHydrating) return;
@@ -204,203 +176,6 @@ export const MesaiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }
   }, [entries, isHydrating, settings.alarm, language]);
-
-  const refreshAutoTrackStatus = useCallback(async (): Promise<AutoTrackingNativeStatus> => {
-    const status = await getNativeAutoTrackStatus();
-    setAutoTrackStatus(status);
-    return status;
-  }, []);
-
-  const entriesRef = useRef(entries);
-  entriesRef.current = entries;
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
-  const pendingLeavesRef = useRef(pendingLeaveConfirmations);
-  pendingLeavesRef.current = pendingLeaveConfirmations;
-
-  const processNativeAutoEvents = useCallback(
-    async (incoming: NativeAutoTrackPendingEvent[]) => {
-      if (!incoming || incoming.length === 0) return;
-
-      let workingEntries = [...entriesRef.current];
-      let entriesChanged = false;
-      let workingPending = [...pendingLeavesRef.current];
-      let pendingChanged = false;
-      const curSettings = settingsRef.current;
-
-      for (const evt of incoming) {
-        if (evt.type === 'auto_overtime') {
-          const session = computeAutoOvertimeSession({
-            date: evt.date,
-            startMillis: evt.startMillis,
-            verifiedExitMillis: evt.verifiedExitMillis,
-            settings: curSettings,
-            existingEntries: workingEntries,
-          });
-          if (session.valid && session.input) {
-            const nowIso = new Date().toISOString();
-            const id =
-              typeof crypto !== 'undefined' && crypto.randomUUID
-                ? crypto.randomUUID()
-                : `auto-ot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-            const newEntry: WorkEntry = {
-              id,
-              date: session.input.date,
-              startTime: session.input.startTime,
-              endTime: session.input.endTime,
-              breakMinutes: session.input.breakMinutes,
-              workType: session.input.workType,
-              overtimeRatePercent: session.input.overtimeRatePercent,
-              overtimeCategory: session.input.overtimeCategory,
-              appliedOvertimeRatePercent: session.input.overtimeRatePercent,
-              appliedHourlyRate: calculateHourlyRate(curSettings),
-              source: 'auto_overtime',
-              autoVerifiedExitAt: session.input.autoVerifiedExitAt,
-              manualDurationMinutes: session.input.manualDurationMinutes,
-              notes: session.input.notes,
-              currency: curSettings.currency,
-              country: curSettings.country ?? 'TR',
-              calculatedDurationMinutes: 0,
-              overtimeDurationMinutes: 0,
-              estimatedEarnings: 0,
-              isPlanned: false,
-              createdAt: nowIso,
-              updatedAt: nowIso,
-            };
-            workingEntries.push(newEntry);
-            entriesChanged = true;
-          }
-        } else if (evt.type === 'auto_leave') {
-          const exists = workingEntries.some((e) => e.date === evt.date);
-          if (!exists) {
-            const nowIso = new Date().toISOString();
-            const id =
-              typeof crypto !== 'undefined' && crypto.randomUUID
-                ? crypto.randomUUID()
-                : `auto-lv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-            const dayPlan = resolvePlannedScheduleForDate(evt.date, curSettings);
-            workingEntries.push({
-              id,
-              date: evt.date,
-              startTime: dayPlan.startTime || curSettings.workStartTime || '09:00',
-              endTime: dayPlan.endTime || curSettings.workEndTime || '18:00',
-              breakMinutes: 0,
-              workType: 'paid_leave',
-              source: 'auto_leave',
-              notes: '',
-              currency: curSettings.currency,
-              country: curSettings.country ?? 'TR',
-              calculatedDurationMinutes: 0,
-              overtimeDurationMinutes: 0,
-              estimatedEarnings: 0,
-              isPlanned: false,
-              createdAt: nowIso,
-              updatedAt: nowIso,
-            });
-            entriesChanged = true;
-          }
-        } else if (evt.type === 'uncertain_leave') {
-          const entryExists = workingEntries.some((e) => e.date === evt.date);
-          const alreadyPending = workingPending.some((p) => p.date === evt.date);
-          if (!entryExists && !alreadyPending) {
-            workingPending.push({
-              id: evt.id || `pending-${evt.date}`,
-              date: evt.date,
-              reason: evt.reason || 'tracking_uncertain',
-              detectedAt: evt.detectedAt || new Date().toISOString(),
-            });
-            pendingChanged = true;
-          }
-        }
-      }
-
-      if (entriesChanged) {
-        const recalculated = recalculateAllEntries(workingEntries, curSettings);
-        entriesRef.current = recalculated;
-        setEntries(recalculated);
-        await storageService.saveEntries(recalculated);
-      }
-      if (pendingChanged) {
-        pendingLeavesRef.current = workingPending;
-        setPendingLeaveConfirmations(workingPending);
-        await storageService.savePendingLeaveConfirmations(workingPending);
-      }
-      if (isNativeAndroidPlatform()) {
-        await refreshAutoTrackStatus();
-      }
-    },
-    [refreshAutoTrackStatus]
-  );
-
-  useEffect(() => {
-    if (isHydrating) return;
-    const autoSig = JSON.stringify({
-      language,
-      country: settings.country ?? 'TR',
-      workStartTime: settings.workStartTime,
-      workEndTime: settings.workEndTime,
-      weeklyWorkDays: settings.weeklyWorkDays,
-      alarmDays: settings.alarm?.daysOfWeek ?? [],
-      workplace: settings.workplace,
-      autoOvertime: settings.autoOvertime,
-      autoLeave: settings.autoLeave,
-      workSchedule: settings.workSchedule,
-      dayScheduleOverrides: settings.dayScheduleOverrides,
-      recordedDates: Array.from(new Set(entries.map((e) => e.date))).sort(),
-    });
-    if (lastSyncedAutoTrackSignatureRef.current !== autoSig) {
-      lastSyncedAutoTrackSignatureRef.current = autoSig;
-      void syncNativeAutoTrackConfig(settings, entries, language).then((st) => {
-        setAutoTrackStatus(st);
-      });
-    }
-  }, [entries, isHydrating, language, settings]);
-
-  useEffect(() => {
-    if (isHydrating || !isNativeAndroidPlatform()) return;
-    let listenerRemoved = false;
-    let listenerHandle: { remove: () => Promise<void> } | null = null;
-
-    const drainQueue = async () => {
-      try {
-        const res = await MesaiAutoTrack.consumePendingEvents();
-        if (res?.events?.length) {
-          await processNativeAutoEvents(res.events);
-        } else {
-          await refreshAutoTrackStatus();
-        }
-      } catch {
-        // Ignore if native plugin not available
-      }
-    };
-
-    void drainQueue();
-
-    void MesaiAutoTrack.addListener('autoTrackEvent', (event) => {
-      void processNativeAutoEvents([event]);
-    }).then((handle) => {
-      if (listenerRemoved) {
-        void handle.remove();
-      } else {
-        listenerHandle = handle;
-      }
-    });
-
-    const onVisChange = () => {
-      if (document.visibilityState === 'visible') {
-        void drainQueue();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisChange);
-
-    return () => {
-      listenerRemoved = true;
-      if (listenerHandle) {
-        void listenerHandle.remove();
-      }
-      document.removeEventListener('visibilitychange', onVisChange);
-    };
-  }, [isHydrating, processNativeAutoEvents, refreshAutoTrackStatus]);
 
   const checkForUpdates = useCallback(
     async (silent = false): Promise<UpdateCheckResult> => {
@@ -651,7 +426,6 @@ export const MesaiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           appliedOvertimeRatePercent: appliedRate,
           appliedHourlyRate: currentHourly,
           source: input.source ?? 'manual',
-          autoVerifiedExitAt: input.autoVerifiedExitAt,
           manualDurationMinutes: input.manualDurationMinutes,
           notes: input.notes.trim(),
           currency: settings.currency,
@@ -802,51 +576,6 @@ export const MesaiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [payrollHistory]
   );
 
-  const confirmPendingLeave = useCallback(
-    async (id: string, workType: 'paid_leave' | 'unpaid_leave') => {
-      const target = pendingLeaveConfirmations.find((p) => p.id === id);
-      const remaining = pendingLeaveConfirmations.filter((p) => p.id !== id);
-      setPendingLeaveConfirmations(remaining);
-      await storageService.savePendingLeaveConfirmations(remaining);
-
-      if (target && !entries.some((e) => e.date === target.date)) {
-        const dayPlan = resolvePlannedScheduleForDate(target.date, settings);
-        await addEntry({
-          date: target.date,
-          startTime: dayPlan.startTime || settings.workStartTime || '09:00',
-          endTime: dayPlan.endTime || settings.workEndTime || '18:00',
-          breakMinutes: 0,
-          workType,
-          source: 'auto_leave',
-          notes: '',
-        });
-      }
-    },
-    [pendingLeaveConfirmations, entries, addEntry, settings]
-  );
-
-  const dismissPendingLeave = useCallback(
-    async (id: string) => {
-      const remaining = pendingLeaveConfirmations.filter((p) => p.id !== id);
-      setPendingLeaveConfirmations(remaining);
-      await storageService.savePendingLeaveConfirmations(remaining);
-    },
-    [pendingLeaveConfirmations]
-  );
-
-  const clearActiveAutoOvertime = useCallback(async () => {
-    if (!isNativeAndroidPlatform()) {
-      setAutoTrackStatus(buildDefaultAutoTrackStatus());
-      return;
-    }
-    try {
-      const st = await MesaiAutoTrack.clearActiveOvertimeSession();
-      setAutoTrackStatus(st);
-    } catch {
-      await refreshAutoTrackStatus();
-    }
-  }, [refreshAutoTrackStatus]);
-
   const resetAllData = useCallback(async () => {
     await storageService.clearAll();
     const freshSettings: UserSettings = { ...DEFAULT_SETTINGS };
@@ -854,16 +583,9 @@ export const MesaiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setSettings(freshSettings);
     setEntries([]);
     setPayrollHistory([]);
-    setPendingLeaveConfirmations([]);
-    lastSyncedAutoTrackSignatureRef.current = '';
     await syncNativeRecordedDates([]);
     await saveNativeAlarmConfig(DEFAULT_SETTINGS.alarm!, [], detectedLang);
-    if (isNativeAndroidPlatform()) {
-      await clearActiveAutoOvertime();
-      const st = await syncNativeAutoTrackConfig(freshSettings, [], detectedLang);
-      setAutoTrackStatus(st);
-    }
-  }, [clearActiveAutoOvertime]);
+  }, []);
 
   return (
     <MesaiContext.Provider
@@ -906,12 +628,6 @@ export const MesaiProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         payrollHistory,
         addPayrollRecord,
         deletePayrollRecord,
-        pendingLeaveConfirmations,
-        confirmPendingLeave,
-        dismissPendingLeave,
-        autoTrackStatus,
-        refreshAutoTrackStatus,
-        clearActiveAutoOvertime,
       }}
     >
       {children}

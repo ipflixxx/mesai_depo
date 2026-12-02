@@ -4,16 +4,12 @@ import { isSupportedLanguage } from '../i18n';
 import {
   CountryCode,
   PayrollRecord,
-  PendingLeaveConfirmation,
   UserSettings,
   WorkEntry,
 } from '../types/mesai';
 import {
-  DEFAULT_AUTO_LEAVE,
-  DEFAULT_AUTO_OVERTIME,
   DEFAULT_OVERTIME_RATES,
   DEFAULT_SETTINGS,
-  DEFAULT_WORKPLACE,
   normalizeOvertimeRates,
 } from '../utils/calculations';
 import {
@@ -27,7 +23,7 @@ const STORE_KV = 'kv_store';
 const SETTINGS_KEY = 'mesai_user_settings_v1';
 const ENTRIES_KEY = 'mesai_work_entries_v1';
 const PAYROLL_HISTORY_KEY = 'mesai_payroll_history_v1';
-const PENDING_LEAVE_KEY = 'mesai_pending_leave_v1';
+const LEGACY_PENDING_LEAVE_KEY = 'mesai_pending_leave_v1';
 
 export interface StorageRepository {
   loadInitial(): Promise<{ settings: UserSettings; entries: WorkEntry[] }>;
@@ -35,8 +31,6 @@ export interface StorageRepository {
   saveEntries(entries: WorkEntry[]): Promise<void>;
   loadPayrollHistory(): Promise<PayrollRecord[]>;
   savePayrollHistory(records: PayrollRecord[]): Promise<void>;
-  loadPendingLeaveConfirmations(): Promise<PendingLeaveConfirmation[]>;
-  savePendingLeaveConfirmations(items: PendingLeaveConfirmation[]): Promise<void>;
   clearAll(): Promise<void>;
 }
 
@@ -126,7 +120,13 @@ function lsSet<T>(key: string, value: T): void {
   }
 }
 
-function normalizeLoadedSettings(saved?: Partial<UserSettings> | null): UserSettings {
+type LegacyUserSettings = Partial<UserSettings> & {
+  workplace?: unknown;
+  autoOvertime?: unknown;
+  autoLeave?: unknown;
+};
+
+function normalizeLoadedSettings(saved?: LegacyUserSettings | null): UserSettings {
   const validCountry: CountryCode | undefined = CountryManager.isValidCountry(saved?.country)
     ? saved.country
     : saved?.onboardingCompleted
@@ -139,9 +139,16 @@ function normalizeLoadedSettings(saved?: Partial<UserSettings> | null): UserSett
     ? CurrencyManager.getDefaultCurrencyForCountry(validCountry)
     : DEFAULT_SETTINGS.currency;
 
+  const {
+    workplace: _legacyWorkplace,
+    autoOvertime: _legacyAutoOvertime,
+    autoLeave: _legacyAutoLeave,
+    ...cleanSaved
+  } = saved ?? {};
+
   return {
     ...DEFAULT_SETTINGS,
-    ...(saved ?? {}),
+    ...cleanSaved,
     country: validCountry,
     countrySettings: CountryManager.normalizeCountrySettings(saved?.countrySettings),
     currency: validCurrency,
@@ -155,47 +162,6 @@ function normalizeLoadedSettings(saved?: Partial<UserSettings> | null): UserSett
         : DEFAULT_SETTINGS.alarm!.daysOfWeek,
     },
     overtimeRates: normalizeOvertimeRates(saved?.overtimeRates ?? DEFAULT_OVERTIME_RATES),
-    workplace: {
-      name: typeof saved?.workplace?.name === 'string' ? saved.workplace.name : DEFAULT_WORKPLACE.name,
-      latitude:
-        typeof saved?.workplace?.latitude === 'number' && Number.isFinite(saved.workplace.latitude)
-          ? saved.workplace.latitude
-          : null,
-      longitude:
-        typeof saved?.workplace?.longitude === 'number' && Number.isFinite(saved.workplace.longitude)
-          ? saved.workplace.longitude
-          : null,
-      radiusMeters:
-        typeof saved?.workplace?.radiusMeters === 'number' &&
-        Number.isFinite(saved.workplace.radiusMeters) &&
-        saved.workplace.radiusMeters >= 50
-          ? Math.min(2000, Math.round(saved.workplace.radiusMeters))
-          : DEFAULT_WORKPLACE.radiusMeters,
-    },
-    autoOvertime: {
-      enabled: Boolean(saved?.autoOvertime?.enabled),
-      graceMinutes:
-        typeof saved?.autoOvertime?.graceMinutes === 'number' &&
-        Number.isFinite(saved.autoOvertime.graceMinutes) &&
-        saved.autoOvertime.graceMinutes >= 1
-          ? Math.min(60, Math.round(saved.autoOvertime.graceMinutes))
-          : DEFAULT_AUTO_OVERTIME.graceMinutes,
-      notifyOnStart:
-        typeof saved?.autoOvertime?.notifyOnStart === 'boolean'
-          ? saved.autoOvertime.notifyOnStart
-          : DEFAULT_AUTO_OVERTIME.notifyOnStart,
-      notifyOnComplete:
-        typeof saved?.autoOvertime?.notifyOnComplete === 'boolean'
-          ? saved.autoOvertime.notifyOnComplete
-          : DEFAULT_AUTO_OVERTIME.notifyOnComplete,
-    },
-    autoLeave: {
-      enabled: Boolean(saved?.autoLeave?.enabled),
-      promptOnUncertain:
-        typeof saved?.autoLeave?.promptOnUncertain === 'boolean'
-          ? saved.autoLeave.promptOnUncertain
-          : DEFAULT_AUTO_LEAVE.promptOnUncertain,
-    },
     workSchedule: normalizeWorkScheduleSettings(saved?.workSchedule, {
       workStartTime: saved?.workStartTime ?? DEFAULT_SETTINGS.workStartTime,
       workEndTime: saved?.workEndTime ?? DEFAULT_SETTINGS.workEndTime,
@@ -209,7 +175,7 @@ function normalizeLoadedSettings(saved?: Partial<UserSettings> | null): UserSett
 }
 
 export function loadSettingsSync(): UserSettings {
-  const saved = lsGet<Partial<UserSettings>>(SETTINGS_KEY);
+  const saved = lsGet<LegacyUserSettings>(SETTINGS_KEY);
   return normalizeLoadedSettings(saved);
 }
 
@@ -224,20 +190,14 @@ export function loadPayrollHistorySync(): PayrollRecord[] {
   return Array.isArray(saved) ? saved : [];
 }
 
-export function loadPendingLeaveConfirmationsSync(): PendingLeaveConfirmation[] {
-  if (typeof window === 'undefined') return [];
-  const saved = lsGet<PendingLeaveConfirmation[]>(PENDING_LEAVE_KEY);
-  return Array.isArray(saved) ? saved : [];
-}
-
 class LocalHybridStorageRepository implements StorageRepository {
   async loadInitial(): Promise<{ settings: UserSettings; entries: WorkEntry[] }> {
     const [idbSettings, idbEntries] = await Promise.all([
-      idbGet<Partial<UserSettings>>(SETTINGS_KEY),
+      idbGet<LegacyUserSettings>(SETTINGS_KEY),
       idbGet<WorkEntry[]>(ENTRIES_KEY),
     ]);
 
-    const lsSettings = lsGet<Partial<UserSettings>>(SETTINGS_KEY);
+    const lsSettings = lsGet<LegacyUserSettings>(SETTINGS_KEY);
     const lsEntries = lsGet<WorkEntry[]>(ENTRIES_KEY);
     const chosenSettings = idbSettings ?? lsSettings ?? {};
     const mergedSettings = normalizeLoadedSettings(chosenSettings);
@@ -279,27 +239,12 @@ class LocalHybridStorageRepository implements StorageRepository {
     await idbSet(PAYROLL_HISTORY_KEY, records);
   }
 
-  async loadPendingLeaveConfirmations(): Promise<PendingLeaveConfirmation[]> {
-    const [idbList, lsList] = await Promise.all([
-      idbGet<PendingLeaveConfirmation[]>(PENDING_LEAVE_KEY),
-      Promise.resolve(lsGet<PendingLeaveConfirmation[]>(PENDING_LEAVE_KEY)),
-    ]);
-    if (Array.isArray(idbList)) return idbList;
-    if (Array.isArray(lsList)) return lsList;
-    return [];
-  }
-
-  async savePendingLeaveConfirmations(items: PendingLeaveConfirmation[]): Promise<void> {
-    lsSet(PENDING_LEAVE_KEY, items);
-    await idbSet(PENDING_LEAVE_KEY, items);
-  }
-
   async clearAll(): Promise<void> {
     try {
       window.localStorage.removeItem(SETTINGS_KEY);
       window.localStorage.removeItem(ENTRIES_KEY);
       window.localStorage.removeItem(PAYROLL_HISTORY_KEY);
-      window.localStorage.removeItem(PENDING_LEAVE_KEY);
+      window.localStorage.removeItem(LEGACY_PENDING_LEAVE_KEY);
     } catch {
       // noop
     }

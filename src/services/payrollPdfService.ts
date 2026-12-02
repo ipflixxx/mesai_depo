@@ -211,7 +211,7 @@ export function buildPayrollReport(params: {
     currency: settings.currency,
     salaryType: settings.salaryType,
     personName: settings.userName.trim(),
-    workplaceName: settings.workplace?.name?.trim() ?? '',
+    workplaceName: '',
     workedDaysCount: workedDaySet.size,
     workDaysTotal,
     baseSalaryAmount,
