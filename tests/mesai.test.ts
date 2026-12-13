@@ -107,10 +107,10 @@ test('AdMob configuration and frequency preserve production IDs, test mode, and 
   assert.equal(persisted.successfulSaveCount, 6);
 });
 
-test('Version constants match 1.0.14 (10014) and com.mesai.app', () => {
+test('Version constants match 1.0.15 (10015) and com.mesai.app', () => {
   assert.equal(APP_ID, 'com.mesai.app');
-  assert.equal(APP_VERSION_NAME, '1.0.14');
-  assert.equal(APP_VERSION_CODE, 10014);
+  assert.equal(APP_VERSION_NAME, '1.0.15');
+  assert.equal(APP_VERSION_CODE, 10015);
 });
 
 test('Turkey 2026 tax calculator preserves statutory SGK, stamp exemption, and min-wage exemption', () => {

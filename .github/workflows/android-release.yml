@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Uygulama Sürümü (örn: 1.0.12)'
+        description: 'Uygulama Sürümü (örn: 1.0.15)'
         required: true
         type: string
       version_code:
-        description: 'Android versionCode (örn: 10012)'
+        description: 'Android versionCode (örn: 10015)'
         required: true
         type: string
       mandatory:
@@ -324,6 +324,167 @@ jobs:
             cat aab-verify.txt
             exit 1
           fi
+
+          unzip -p "$AAB_SRC" base/manifest/AndroidManifest.xml > aab-manifest.pb
+          node -e '
+            const fs = require("fs");
+            const buf = fs.readFileSync("aab-manifest.pb");
+            const expectedCode = Number(process.env.EXPECTED_VERSION_CODE);
+            const expectedName = process.env.EXPECTED_VERSION_NAME;
+
+            function readVarint(b, pos) {
+              let val = 0n, shift = 0n;
+              while (pos < b.length) {
+                const byte = b[pos++];
+                val |= BigInt(byte & 0x7f) << shift;
+                if ((byte & 0x80) === 0) return [val, pos];
+                shift += 7n;
+              }
+              throw new Error("Truncated varint in AAB manifest");
+            }
+
+            function skipField(b, pos, wireType) {
+              if (wireType === 0) return readVarint(b, pos)[1];
+              if (wireType === 1) return pos + 8;
+              if (wireType === 2) {
+                const [len, next] = readVarint(b, pos);
+                return next + Number(len);
+              }
+              if (wireType === 5) return pos + 4;
+              throw new Error("Unsupported protobuf wireType: " + wireType);
+            }
+
+            function parseElement(b) {
+              let pos = 0, name = "";
+              const attrs = [];
+              while (pos < b.length) {
+                const [tag, nextPos] = readVarint(b, pos);
+                pos = nextPos;
+                const fieldNo = Number(tag >> 3n);
+                const wireType = Number(tag & 7n);
+                if (fieldNo === 3 && wireType === 2) {
+                  const [len, sPos] = readVarint(b, pos);
+                  name = b.toString("utf8", sPos, sPos + Number(len));
+                  pos = sPos + Number(len);
+                } else if (fieldNo === 4 && wireType === 2) {
+                  const [len, aPos] = readVarint(b, pos);
+                  attrs.push(b.subarray(aPos, aPos + Number(len)));
+                  pos = aPos + Number(len);
+                } else {
+                  pos = skipField(b, pos, wireType);
+                }
+              }
+              return { name, attrs };
+            }
+
+            function parseCompiledItemValue(b) {
+              let pos = 0;
+              while (pos < b.length) {
+                const [tag, nextPos] = readVarint(b, pos);
+                pos = nextPos;
+                const fieldNo = Number(tag >> 3n);
+                const wireType = Number(tag & 7n);
+                if ((fieldNo === 2 || fieldNo === 3) && wireType === 2) {
+                  const [len, iPos] = readVarint(b, pos);
+                  const sub = b.subarray(iPos, iPos + Number(len));
+                  let sp = 0;
+                  while (sp < sub.length) {
+                    const [st, sn] = readVarint(sub, sp);
+                    sp = sn;
+                    const sf = Number(st >> 3n);
+                    const sw = Number(st & 7n);
+                    if (sf === 1 && sw === 2) {
+                      const [slen, sStart] = readVarint(sub, sp);
+                      return sub.toString("utf8", sStart, sStart + Number(slen));
+                    }
+                    sp = skipField(sub, sp, sw);
+                  }
+                  pos = iPos + Number(len);
+                } else if (fieldNo === 7 && wireType === 2) {
+                  const [len, pPos] = readVarint(b, pos);
+                  const sub = b.subarray(pPos, pPos + Number(len));
+                  let pp = 0;
+                  while (pp < sub.length) {
+                    const [pt, pn] = readVarint(sub, pp);
+                    pp = pn;
+                    const pf = Number(pt >> 3n);
+                    const pw = Number(pt & 7n);
+                    if ((pf === 6 || pf === 7) && pw === 0) {
+                      const [numVal] = readVarint(sub, pp);
+                      return String(Number(numVal & 0xffffffffn));
+                    }
+                    pp = skipField(sub, pp, pw);
+                  }
+                  pos = pPos + Number(len);
+                } else {
+                  pos = skipField(b, pos, wireType);
+                }
+              }
+              return "";
+            }
+
+            function parseAttr(b) {
+              let pos = 0, name = "", value = "", compiled = "";
+              while (pos < b.length) {
+                const [tag, nextPos] = readVarint(b, pos);
+                pos = nextPos;
+                const fieldNo = Number(tag >> 3n);
+                const wireType = Number(tag & 7n);
+                if ((fieldNo === 2 || fieldNo === 3) && wireType === 2) {
+                  const [len, sPos] = readVarint(b, pos);
+                  const str = b.toString("utf8", sPos, sPos + Number(len));
+                  if (fieldNo === 2) name = str;
+                  if (fieldNo === 3) value = str;
+                  pos = sPos + Number(len);
+                } else if (fieldNo === 6 && wireType === 2) {
+                  const [len, cPos] = readVarint(b, pos);
+                  compiled = parseCompiledItemValue(b.subarray(cPos, cPos + Number(len)));
+                  pos = cPos + Number(len);
+                } else {
+                  pos = skipField(b, pos, wireType);
+                }
+              }
+              return { name, value: value || compiled };
+            }
+
+            let rootElBuf = null, pos = 0;
+            while (pos < buf.length) {
+              const [tag, nextPos] = readVarint(buf, pos);
+              pos = nextPos;
+              const fieldNo = Number(tag >> 3n);
+              const wireType = Number(tag & 7n);
+              if (fieldNo === 1 && wireType === 2) {
+                const [len, ePos] = readVarint(buf, pos);
+                rootElBuf = buf.subarray(ePos, ePos + Number(len));
+                break;
+              }
+              pos = skipField(buf, pos, wireType);
+            }
+            if (!rootElBuf) throw new Error("AAB base/manifest/AndroidManifest.xml root element missing");
+            const manifestEl = parseElement(rootElBuf);
+            if (manifestEl.name !== "manifest") {
+              throw new Error("AAB manifest root element unexpected: " + manifestEl.name);
+            }
+            const attrMap = {};
+            for (const a of manifestEl.attrs) {
+              const parsed = parseAttr(a);
+              if (parsed.name) attrMap[parsed.name] = parsed.value;
+            }
+            const aabPackage = attrMap.package || "";
+            const aabVersionCode = Number(attrMap.versionCode || 0);
+            const aabVersionName = attrMap.versionName || "";
+            console.log(`AAB Paket ve Sürüm Doğrulaması: package=${aabPackage} versionCode=${aabVersionCode} versionName=${aabVersionName}`);
+            if (aabPackage !== "com.mesai.app") {
+              throw new Error(`AAB paket kimliği com.mesai.app değil: ${aabPackage}`);
+            }
+            if (aabVersionCode !== expectedCode) {
+              throw new Error(`AAB versionCode uyuşmazlığı (beklenen ${expectedCode}, gerçek ${aabVersionCode})`);
+            }
+            if (aabVersionName !== expectedName) {
+              throw new Error(`AAB versionName uyuşmazlığı (beklenen ${expectedName}, gerçek ${aabVersionName})`);
+            }
+          '
+          rm -f aab-manifest.pb
 
           LC_ALL=C keytool -printcert -jarfile "$AAB_SRC" > aab-certs.txt
 
@@ -1079,4 +1240,4 @@ jobs:
         shell: bash
         run: |
           rm -f "${{ github.workspace }}/android/app/release.keystore"
-          rm -rf release-out apk-certs.txt aab-certs.txt aab-verify.txt
+          rm -rf release-out apk-certs.txt aab-certs.txt aab-verify.txt aab-manifest.pb
