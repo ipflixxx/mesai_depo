@@ -33,6 +33,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
+import { AdBannerSlot } from '../components/AdBannerSlot';
 import { CountryTaxParamsForm } from '../components/CountryTaxParamsForm';
 import { MesaiAlarmSection } from '../components/MesaiAlarmSection';
 import { MesaiWordmark } from '../components/MesaiWordmark';
@@ -493,6 +494,8 @@ export const SettingsPage: React.FC = () => {
             );
           })}
         </nav>
+
+        <AdBannerSlot slotId="settings" />
       </div>
     );
   }

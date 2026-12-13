@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { CalendarClock, Check, Moon, RotateCcw, X } from 'lucide-react';
 import { useMesai } from '../context/MesaiContext';
+import { adService } from '../services/adService';
 import { DayScheduleOverride, DayScheduleOverrideKind } from '../types/mesai';
 import { formatDuration, formatLocalizedDate } from '../utils/calculations';
 import {
@@ -37,6 +38,13 @@ export const DayScheduleModal: React.FC<DayScheduleModalProps> = ({ isOpen, date
   const [endTime, setEndTime] = useState('18:00');
   const [breakMinutes, setBreakMinutes] = useState('60');
   const [note, setNote] = useState('');
+
+  useEffect(() => {
+    adService.setBannerSuppressed('day-schedule-modal', isOpen);
+    return () => {
+      adService.setBannerSuppressed('day-schedule-modal', false);
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;

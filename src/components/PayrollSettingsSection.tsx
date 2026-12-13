@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Download,
@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMesai } from '../context/MesaiContext';
+import { adService } from '../services/adService';
 import {
   buildPayrollReport,
   createPayrollHistoryRecord,
@@ -48,6 +49,13 @@ export const PayrollSettingsSection: React.FC = () => {
     null
   );
 
+  useEffect(() => {
+    adService.setBannerSuppressed('payroll-preview-modal', Boolean(activePreview));
+    return () => {
+      adService.setBannerSuppressed('payroll-preview-modal', false);
+    };
+  }, [activePreview]);
+
   const monthOptions = useMemo(() => {
     const fmt = new Intl.DateTimeFormat(locale, { month: 'long' });
     return Array.from({ length: 12 }, (_, idx) => {
@@ -67,6 +75,7 @@ export const PayrollSettingsSection: React.FC = () => {
   const handleGenerate = async () => {
     setFeedback(null);
     setIsGenerating(true);
+    let generatedAndOpened = false;
     try {
       const report = buildPayrollReport({
         entries,
@@ -88,10 +97,15 @@ export const PayrollSettingsSection: React.FC = () => {
         pdfBlob: rendered.pdfBlob,
         fileName: rendered.fileName,
       });
+      generatedAndOpened = true;
     } catch {
       setFeedback({ type: 'error', text: t.payroll.saveFailed });
     } finally {
       setIsGenerating(false);
+    }
+
+    if (generatedAndOpened) {
+      void adService.recordSuccessfulPayrollGenerate();
     }
   };
 

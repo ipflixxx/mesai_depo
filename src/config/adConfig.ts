@@ -1,35 +1,46 @@
 export type AdEnvironmentMode = 'test' | 'production';
 
 /**
- * Master test-mode switch. Keep true until live AdMob ads are explicitly approved.
+ * Master test-mode switch. False for live production AdMob ads.
  */
-export const ADMOB_IS_TEST_MODE = true;
+export const ADMOB_IS_TEST_MODE = false;
 
 /**
  * Google Mobile Ads official Android test identifiers.
  */
 export const GOOGLE_TEST_ADMOB_APP_ID = 'ca-app-pub-3940256099942544~3347511713';
+export const GOOGLE_TEST_BANNER_AD_UNIT_ID = 'ca-app-pub-3940256099942544/9214589741';
 export const GOOGLE_TEST_INTERSTITIAL_AD_UNIT_ID = 'ca-app-pub-3940256099942544/1033173712';
 
 /**
  * Production AdMob identifiers for MESAİ (com.mesai.app).
- * Inactive while ADMOB_IS_TEST_MODE is true.
  */
 export const PRODUCTION_ADMOB_APP_ID = 'ca-app-pub-6163614817121854~5113437207';
+export const PRODUCTION_BANNER_AD_UNIT_ID = 'ca-app-pub-6163614817121854/7629148233';
 export const PRODUCTION_INTERSTITIAL_AD_UNIT_ID = 'ca-app-pub-6163614817121854/2682714980';
 
 export const ADMOB_PROFILES = {
   test: {
     appId: GOOGLE_TEST_ADMOB_APP_ID,
+    bannerAdUnitId: GOOGLE_TEST_BANNER_AD_UNIT_ID,
     interstitialAdUnitId: GOOGLE_TEST_INTERSTITIAL_AD_UNIT_ID,
   },
   production: {
     appId: PRODUCTION_ADMOB_APP_ID,
+    bannerAdUnitId: PRODUCTION_BANNER_AD_UNIT_ID,
     interstitialAdUnitId: PRODUCTION_INTERSTITIAL_AD_UNIT_ID,
   },
 } as const;
 
-export const INTERSTITIAL_AD_FREQUENCY = 2;
+/**
+ * Interstitial frequency & global cooldown rules.
+ */
+export const WORK_ENTRY_INTERSTITIAL_FREQUENCY = 1;
+export const PAYROLL_INTERSTITIAL_FREQUENCY = 1;
+export const CALCULATOR_INTERSTITIAL_FREQUENCY = 2;
+export const INTERSTITIAL_AD_FREQUENCY = WORK_ENTRY_INTERSTITIAL_FREQUENCY;
+export const INTERSTITIAL_COOLDOWN_MS = 60_000;
+
 export const AD_COUNTER_STORAGE_KEY = 'mesai_ad_state_v1';
 
 export interface AdMobConfig {
@@ -39,10 +50,15 @@ export interface AdMobConfig {
   isProductionConfigured: boolean;
   adsEnabled: boolean;
   appId: string;
+  bannerAdUnitId: string;
   interstitialAdUnitId: string;
   productionAppId: string;
+  productionBannerAdUnitId: string;
   productionInterstitialAdUnitId: string;
   interstitialFrequency: number;
+  payrollInterstitialFrequency: number;
+  calculatorInterstitialFrequency: number;
+  interstitialCooldownMs: number;
 }
 
 const ADMOB_APP_ID_REGEX = /^ca-app-pub-\d{10,20}~\d{6,16}$/;
@@ -78,17 +94,21 @@ export function resolveAdMobConfig(
 ): AdMobConfig {
   const env = envOverride ?? readEnv();
   const envAppId = String(env.VITE_ADMOB_APP_ID || '').trim() || ADMOB_PROFILES.production.appId;
+  const envBannerId =
+    String(env.VITE_ADMOB_BANNER_AD_UNIT_ID || '').trim() ||
+    ADMOB_PROFILES.production.bannerAdUnitId;
   const envInterstitialId =
     String(env.VITE_ADMOB_INTERSTITIAL_AD_UNIT_ID || '').trim() ||
     ADMOB_PROFILES.production.interstitialAdUnitId;
 
   const isProductionConfigured =
-    isValidProductionAdMobAppId(envAppId) && isValidProductionAdUnitId(envInterstitialId);
+    isValidProductionAdMobAppId(envAppId) &&
+    isValidProductionAdUnitId(envBannerId) &&
+    isValidProductionAdUnitId(envInterstitialId);
 
+  const requestedEnvMode = String(env.VITE_ADMOB_ENV || '').trim().toLowerCase();
   const requestedMode: AdEnvironmentMode =
-    !forceTestMode && String(env.VITE_ADMOB_ENV || '').trim().toLowerCase() === 'production'
-      ? 'production'
-      : 'test';
+    forceTestMode || requestedEnvMode === 'test' ? 'test' : 'production';
 
   if (forceTestMode || requestedMode === 'test') {
     return {
@@ -98,10 +118,15 @@ export function resolveAdMobConfig(
       isProductionConfigured,
       adsEnabled: true,
       appId: ADMOB_PROFILES.test.appId,
+      bannerAdUnitId: ADMOB_PROFILES.test.bannerAdUnitId,
       interstitialAdUnitId: ADMOB_PROFILES.test.interstitialAdUnitId,
       productionAppId: isProductionConfigured ? envAppId : '',
+      productionBannerAdUnitId: isProductionConfigured ? envBannerId : '',
       productionInterstitialAdUnitId: isProductionConfigured ? envInterstitialId : '',
-      interstitialFrequency: INTERSTITIAL_AD_FREQUENCY,
+      interstitialFrequency: WORK_ENTRY_INTERSTITIAL_FREQUENCY,
+      payrollInterstitialFrequency: PAYROLL_INTERSTITIAL_FREQUENCY,
+      calculatorInterstitialFrequency: CALCULATOR_INTERSTITIAL_FREQUENCY,
+      interstitialCooldownMs: INTERSTITIAL_COOLDOWN_MS,
     };
   }
 
@@ -113,10 +138,15 @@ export function resolveAdMobConfig(
       isProductionConfigured: true,
       adsEnabled: true,
       appId: envAppId,
+      bannerAdUnitId: envBannerId,
       interstitialAdUnitId: envInterstitialId,
       productionAppId: envAppId,
+      productionBannerAdUnitId: envBannerId,
       productionInterstitialAdUnitId: envInterstitialId,
-      interstitialFrequency: INTERSTITIAL_AD_FREQUENCY,
+      interstitialFrequency: WORK_ENTRY_INTERSTITIAL_FREQUENCY,
+      payrollInterstitialFrequency: PAYROLL_INTERSTITIAL_FREQUENCY,
+      calculatorInterstitialFrequency: CALCULATOR_INTERSTITIAL_FREQUENCY,
+      interstitialCooldownMs: INTERSTITIAL_COOLDOWN_MS,
     };
   }
 
@@ -127,9 +157,14 @@ export function resolveAdMobConfig(
     isProductionConfigured: false,
     adsEnabled: false,
     appId: '',
+    bannerAdUnitId: '',
     interstitialAdUnitId: '',
     productionAppId: '',
+    productionBannerAdUnitId: '',
     productionInterstitialAdUnitId: '',
-    interstitialFrequency: INTERSTITIAL_AD_FREQUENCY,
+    interstitialFrequency: WORK_ENTRY_INTERSTITIAL_FREQUENCY,
+    payrollInterstitialFrequency: PAYROLL_INTERSTITIAL_FREQUENCY,
+    calculatorInterstitialFrequency: CALCULATOR_INTERSTITIAL_FREQUENCY,
+    interstitialCooldownMs: INTERSTITIAL_COOLDOWN_MS,
   };
 }

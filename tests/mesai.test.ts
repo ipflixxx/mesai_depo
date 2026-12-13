@@ -6,13 +6,24 @@ import {
   AD_COUNTER_STORAGE_KEY,
   ADMOB_IS_TEST_MODE,
   ADMOB_PROFILES,
+  CALCULATOR_INTERSTITIAL_FREQUENCY,
   INTERSTITIAL_AD_FREQUENCY,
+  INTERSTITIAL_COOLDOWN_MS,
+  PAYROLL_INTERSTITIAL_FREQUENCY,
+  PRODUCTION_ADMOB_APP_ID,
+  PRODUCTION_BANNER_AD_UNIT_ID,
+  PRODUCTION_INTERSTITIAL_AD_UNIT_ID,
+  WORK_ENTRY_INTERSTITIAL_FREQUENCY,
   resolveAdMobConfig,
 } from '../src/config/adConfig';
 import { APP_ID, APP_VERSION_CODE, APP_VERSION_NAME } from '../src/config/appInfo';
 import { DEFAULT_COUNTRY_SETTINGS } from '../src/country/CountryManager';
 import { getTranslations, SUPPORTED_LANGUAGES } from '../src/i18n';
-import { adService } from '../src/services/adService';
+import {
+  _resetAdServiceRuntimeForTests,
+  _setAdServiceTestHooks,
+  adService,
+} from '../src/services/adService';
 import { isOfficialHoliday } from '../src/services/holidayService';
 import { buildPayrollReport } from '../src/services/payrollPdfService';
 import { loadSettingsSync } from '../src/services/storageService';
@@ -65,10 +76,22 @@ function installMockWindowStorage(initial: Record<string, string> = {}) {
   return store;
 }
 
-test('AdMob configuration and frequency preserve production IDs, test mode, and 1-in-2 frequency', async () => {
-  assert.equal(INTERSTITIAL_AD_FREQUENCY, 2);
-  assert.equal(ADMOB_IS_TEST_MODE, true);
+test('AdMob production configuration uses live App/Banner/Interstitial IDs and updated frequencies', async () => {
+  assert.equal(ADMOB_IS_TEST_MODE, false);
+  assert.equal(WORK_ENTRY_INTERSTITIAL_FREQUENCY, 1);
+  assert.equal(PAYROLL_INTERSTITIAL_FREQUENCY, 1);
+  assert.equal(CALCULATOR_INTERSTITIAL_FREQUENCY, 2);
+  assert.equal(INTERSTITIAL_AD_FREQUENCY, 1);
+  assert.equal(INTERSTITIAL_COOLDOWN_MS, 60_000);
+  assert.equal(PRODUCTION_ADMOB_APP_ID, 'ca-app-pub-6163614817121854~5113437207');
+  assert.equal(PRODUCTION_BANNER_AD_UNIT_ID, 'ca-app-pub-6163614817121854/7629148233');
+  assert.equal(PRODUCTION_INTERSTITIAL_AD_UNIT_ID, 'ca-app-pub-6163614817121854/2682714980');
+
   assert.equal(ADMOB_PROFILES.production.appId, 'ca-app-pub-6163614817121854~5113437207');
+  assert.equal(
+    ADMOB_PROFILES.production.bannerAdUnitId,
+    'ca-app-pub-6163614817121854/7629148233'
+  );
   assert.equal(
     ADMOB_PROFILES.production.interstitialAdUnitId,
     'ca-app-pub-6163614817121854/2682714980'
@@ -77,40 +100,134 @@ test('AdMob configuration and frequency preserve production IDs, test mode, and 
     ADMOB_PROFILES.test.interstitialAdUnitId,
     'ca-app-pub-3940256099942544/1033173712'
   );
+
   const resolved = resolveAdMobConfig({});
-  assert.equal(resolved.effectiveMode, 'test');
-  assert.equal(resolved.isTestMode, true);
-  assert.equal(resolved.interstitialFrequency, 2);
+  assert.equal(resolved.effectiveMode, 'production');
+  assert.equal(resolved.isTestMode, false);
+  assert.equal(resolved.adsEnabled, true);
+  assert.equal(resolved.appId, 'ca-app-pub-6163614817121854~5113437207');
+  assert.equal(resolved.bannerAdUnitId, 'ca-app-pub-6163614817121854/7629148233');
+  assert.equal(resolved.interstitialAdUnitId, 'ca-app-pub-6163614817121854/2682714980');
+  assert.equal(resolved.interstitialFrequency, 1);
+  assert.equal(resolved.payrollInterstitialFrequency, 1);
+  assert.equal(resolved.calculatorInterstitialFrequency, 2);
+  assert.equal(resolved.interstitialCooldownMs, 60_000);
   assert.equal(AD_COUNTER_STORAGE_KEY, 'mesai_ad_state_v1');
 
-  const store = installMockWindowStorage();
+  // Legacy web runtime safely skips native ads without corrupting counters
+  _resetAdServiceRuntimeForTests();
+  const store = installMockWindowStorage({
+    [AD_COUNTER_STORAGE_KEY]: JSON.stringify({ successfulSaveCount: 4 }),
+  });
 
-  const expectedSequence = [
-    { count: 1, shouldShow: false },
-    { count: 2, shouldShow: true },
-    { count: 3, shouldShow: false },
-    { count: 4, shouldShow: true },
-    { count: 5, shouldShow: false },
-    { count: 6, shouldShow: true },
-  ];
-
-  for (const step of expectedSequence) {
-    const res = await adService.recordSuccessfulWorkEntrySave();
-    assert.equal(res.saveCount, step.count);
-    assert.equal(res.shouldShow, step.shouldShow);
-    // In non-Android/web test environment, native plugin is skipped cleanly without retrying or corrupting counter
-    assert.equal(res.shown, false);
-    assert.equal(adService.getSuccessfulSaveCount(), step.count);
-  }
+  const webSave = await adService.recordSuccessfulWorkEntrySave({ nowMs: 1_000_000 });
+  assert.equal(webSave.saveCount, 5);
+  assert.equal(webSave.shouldShow, true);
+  assert.equal(webSave.shown, false);
+  assert.equal(webSave.reason, 'not_native_android');
+  assert.equal(adService.getSuccessfulSaveCount(), 5);
 
   const persisted = JSON.parse(store.get('mesai_ad_state_v1') || '{}');
-  assert.equal(persisted.successfulSaveCount, 6);
+  assert.equal(persisted.successfulSaveCount, 5);
 });
 
-test('Version constants match 1.0.15 (10015) and com.mesai.app', () => {
+test('Interstitial frequencies, 60s shared cooldown, calculator deduplication, and single-flight lock work reliably', async () => {
+  _resetAdServiceRuntimeForTests();
+  const store = installMockWindowStorage();
+  let nativeShowCount = 0;
+
+  _setAdServiceTestHooks({
+    isNativeAndroid: () => true,
+    initAds: async () => true,
+    preloadInterstitial: async () => undefined,
+    showInterstitial: async () => {
+      nativeShowCount += 1;
+      return { shown: true };
+    },
+  });
+
+  try {
+    // 1. Work entry triggers 1-in-1 when outside cooldown
+    const w1 = await adService.recordSuccessfulWorkEntrySave({ nowMs: 100_000 });
+    assert.equal(w1.saveCount, 1);
+    assert.equal(w1.shouldShow, true);
+    assert.equal(w1.shown, true);
+    assert.equal(nativeShowCount, 1);
+
+    // 2. Payroll within 60s cooldown does NOT show a second ad
+    const p1 = await adService.recordSuccessfulPayrollGenerate({ nowMs: 130_000 });
+    assert.equal(p1.payrollCount, 1);
+    assert.equal(p1.shouldShow, true);
+    assert.equal(p1.shown, false);
+    assert.equal(p1.reason, 'cooldown_active');
+    assert.equal(nativeShowCount, 1);
+
+    // 3. Payroll at >= 60s shows successfully
+    const p2 = await adService.recordSuccessfulPayrollGenerate({ nowMs: 165_000 });
+    assert.equal(p2.payrollCount, 2);
+    assert.equal(p2.shouldShow, true);
+    assert.equal(p2.shown, true);
+    assert.equal(nativeShowCount, 2);
+
+    // 4. Calculator sessions: 1st does NOT show; duplicate sessionId is ignored; 2nd shows after 60s
+    const c1 = await adService.recordCompletedCalculatorSession('calc:brut-net:1', {
+      nowMs: 250_000,
+    });
+    assert.equal(c1.sessionCount, 1);
+    assert.equal(c1.shouldShow, false);
+    assert.equal(c1.shown, false);
+
+    const c1Dup = await adService.recordCompletedCalculatorSession('calc:brut-net:1', {
+      nowMs: 251_000,
+    });
+    assert.equal(c1Dup.duplicate, true);
+    assert.equal(c1Dup.sessionCount, 1);
+    assert.equal(c1Dup.shouldShow, false);
+
+    const c2 = await adService.recordCompletedCalculatorSession('calc:issizlik:2', {
+      nowMs: 260_000,
+    });
+    assert.equal(c2.sessionCount, 2);
+    assert.equal(c2.shouldShow, true);
+    assert.equal(c2.shown, true);
+    assert.equal(nativeShowCount, 3);
+
+    // 5. Verify persisted counters & cooldown timestamp in mesai_ad_state_v1
+    const savedState = JSON.parse(store.get('mesai_ad_state_v1') || '{}');
+    assert.equal(savedState.successfulSaveCount, 1);
+    assert.equal(savedState.payrollGenerateCount, 2);
+    assert.equal(savedState.calculatorSessionCount, 2);
+    assert.equal(savedState.lastInterstitialShownAt, 260_000);
+
+    // 6. Single-flight lock prevents overlapping interstitial calls
+    let releaseAd!: () => void;
+    _setAdServiceTestHooks({
+      isNativeAndroid: () => true,
+      initAds: async () => true,
+      showInterstitial: () =>
+        new Promise((resolve) => {
+          releaseAd = () => resolve({ shown: true });
+        }),
+    });
+
+    const firstInFlight = adService.recordSuccessfulWorkEntrySave({ nowMs: 400_000 });
+    await new Promise((r) => setTimeout(r, 10));
+    const concurrentCall = await adService.recordSuccessfulPayrollGenerate({ nowMs: 400_100 });
+    assert.equal(concurrentCall.shown, false);
+    assert.equal(concurrentCall.reason, 'already_showing');
+
+    releaseAd();
+    const finished = await firstInFlight;
+    assert.equal(finished.shown, true);
+  } finally {
+    _resetAdServiceRuntimeForTests();
+  }
+});
+
+test('Version constants match 1.0.16 (10016) and com.mesai.app', () => {
   assert.equal(APP_ID, 'com.mesai.app');
-  assert.equal(APP_VERSION_NAME, '1.0.15');
-  assert.equal(APP_VERSION_CODE, 10015);
+  assert.equal(APP_VERSION_NAME, '1.0.16');
+  assert.equal(APP_VERSION_CODE, 10016);
 });
 
 test('Turkey 2026 tax calculator preserves statutory SGK, stamp exemption, and min-wage exemption', () => {

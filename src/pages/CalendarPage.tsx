@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
+import { AdBannerSlot } from '../components/AdBannerSlot';
 import { MonthlyCalendarGrid } from '../components/MonthlyCalendarGrid';
 import { useMesai } from '../context/MesaiContext';
 import { formatTemplate } from '../i18n';
@@ -313,6 +314,8 @@ export const CalendarPage: React.FC = () => {
           </span>
         </div>
       </section>
+
+      <AdBannerSlot slotId="earnings" />
 
       {/* 3. Aylık Günlük Kayıtlar Tablosu (Mobilde Akıllı 3 Sütunlu Tablo, Masaüstünde 5 Sütunlu Tablo) */}
       <section className="rounded-3xl bg-[#FFFFFF] dark:bg-[#191E1B] border border-[#CBD5CF] dark:border-white/[0.08] p-3.5 min-[360px]:p-4 sm:p-6">

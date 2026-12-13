@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { BarChart3, Calculator, Home, Settings, Wallet } from 'lucide-react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useMesai } from '../context/MesaiContext';
+import { adService } from '../services/adService';
 import { AndroidUpdateModal } from './AndroidUpdateModal';
 import { DeleteEntryConfirmModal } from './DeleteEntryConfirmModal';
 import { WorkEntryModal } from './WorkEntryModal';
@@ -34,6 +35,15 @@ export const AppShell: React.FC = () => {
     { to: '/hesaplama', label: t.nav.calculator, icon: Calculator, end: false },
     { to: '/ayarlar', label: t.nav.settings, icon: Settings, end: false },
   ];
+
+  useEffect(() => {
+    const anyShellModalOpen =
+      modalState.isOpen || Boolean(pendingDeleteEntry) || isUpdateModalOpen;
+    adService.setBannerSuppressed('app-shell-modals', anyShellModalOpen);
+    return () => {
+      adService.setBannerSuppressed('app-shell-modals', false);
+    };
+  }, [modalState.isOpen, pendingDeleteEntry, isUpdateModalOpen]);
 
   useEffect(() => {
     window.__mesaiHandleAndroidBack = () => {
@@ -95,6 +105,7 @@ export const AppShell: React.FC = () => {
       {/* Bottom Fixed Tab Bar */}
       <nav
         aria-label={t.nav.ariaLabel}
+        data-mesai-bottom-nav="true"
         className="fixed bottom-0 left-0 right-0 z-40 bg-[#FFFFFF]/92 dark:bg-[#191E1B]/92 backdrop-blur-md border-t border-[#CBD5CF] dark:border-white/[0.07] pb-safe"
       >
         <div className="grid grid-cols-5 gap-0.5 sm:gap-1 h-16 max-w-2xl mx-auto px-1.5 sm:px-2">

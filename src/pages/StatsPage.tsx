@@ -11,6 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { AdBannerSlot } from '../components/AdBannerSlot';
 import { useMesai } from '../context/MesaiContext';
 import { useResolvedDark } from '../hooks/useTheme';
 import { formatTemplate } from '../i18n';
@@ -410,6 +411,8 @@ export const StatsPage: React.FC = () => {
               </p>
             </div>
           </section>
+
+          <AdBannerSlot slotId="stats" />
 
           {/* Overtime Rate Breakdown (%50 / %75 / %100) */}
           <section className="rounded-3xl bg-[#FFFFFF] dark:bg-[#191E1B] border border-[#CBD5CF] dark:border-white/[0.08] p-4 sm:p-5 space-y-3">

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Moon, Settings as SettingsIcon, Sun } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { AdBannerSlot } from '../components/AdBannerSlot';
 import { MesaiWordmark } from '../components/MesaiWordmark';
 import { MonthlyCalendarGrid } from '../components/MonthlyCalendarGrid';
 import { useMesai } from '../context/MesaiContext';
@@ -281,6 +282,8 @@ export const DashboardPage: React.FC = () => {
           </div>
         </div>
       </section>
+
+      <AdBannerSlot slotId="dashboard" />
 
       {/* 3. Son Kazanç Özeti */}
       <section

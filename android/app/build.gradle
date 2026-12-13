@@ -1,13 +1,16 @@
 apply plugin: 'com.android.application'
 
-def resolvedVersionCode = (System.getenv("ANDROID_VERSION_CODE") ?: "10015").toInteger()
-def resolvedVersionName = System.getenv("ANDROID_VERSION_NAME") ?: "1.0.15"
+def resolvedVersionCode = (System.getenv("ANDROID_VERSION_CODE") ?: "10016").toInteger()
+def resolvedVersionName = System.getenv("ANDROID_VERSION_NAME") ?: "1.0.16"
 
-def admobIsTestMode = true
+def admobIsTestMode = (System.getenv("ADMOB_IS_TEST_MODE") ?: "false").toBoolean()
 def productionAdmobAppId = (System.getenv("ADMOB_APP_ID") ?: "ca-app-pub-6163614817121854~5113437207").trim()
 def productionAdmobInterstitialId = (System.getenv("ADMOB_INTERSTITIAL_AD_UNIT_ID") ?: "ca-app-pub-6163614817121854/2682714980").trim()
+def productionAdmobBannerId = (System.getenv("ADMOB_BANNER_AD_UNIT_ID") ?: "ca-app-pub-6163614817121854/7629148233").trim()
 def testAdmobInterstitialId = "ca-app-pub-3940256099942544/1033173712"
+def testAdmobBannerId = "ca-app-pub-3940256099942544/9214589741"
 def resolvedAdmobInterstitialId = admobIsTestMode ? testAdmobInterstitialId : productionAdmobInterstitialId
+def resolvedAdmobBannerId = admobIsTestMode ? testAdmobBannerId : productionAdmobBannerId
 
 android {
     namespace = "com.mesai.app"
@@ -26,8 +29,10 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField "String", "ADMOB_ENV", "\"${admobIsTestMode ? 'test' : 'production'}\""
         buildConfigField "String", "ADMOB_INTERSTITIAL_AD_UNIT_ID", "\"${resolvedAdmobInterstitialId}\""
+        buildConfigField "String", "ADMOB_BANNER_AD_UNIT_ID", "\"${resolvedAdmobBannerId}\""
         buildConfigField "String", "ADMOB_PRODUCTION_APP_ID", "\"${productionAdmobAppId}\""
         buildConfigField "String", "ADMOB_PRODUCTION_INTERSTITIAL_AD_UNIT_ID", "\"${productionAdmobInterstitialId}\""
+        buildConfigField "String", "ADMOB_PRODUCTION_BANNER_AD_UNIT_ID", "\"${productionAdmobBannerId}\""
         buildConfigField "boolean", "ADMOB_IS_TEST_MODE", "${admobIsTestMode}"
         aaptOptions {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'

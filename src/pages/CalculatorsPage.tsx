@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -13,6 +13,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
+import { AdBannerSlot } from '../components/AdBannerSlot';
 import { SickPayCalculatorView } from '../components/benefits/SickPayCalculatorView';
 import { UnemploymentCalculatorView } from '../components/benefits/UnemploymentCalculatorView';
 import { CountryTaxParamsForm } from '../components/CountryTaxParamsForm';
@@ -20,11 +21,22 @@ import { NumericInput, parseLocaleNumber } from '../components/NumericInput';
 import { useMesai } from '../context/MesaiContext';
 import { COUNTRIES } from '../country/CountryManager';
 import { formatTemplate } from '../i18n';
+import { adService } from '../services/adService';
 import { TaxCalculationEngine } from '../tax/TaxCalculationEngine';
 import { SalaryInputMode, SalaryPeriodInput } from '../tax/types';
 import { formatCurrency } from '../utils/calculations';
 
 type CalcTab = 'grossNet' | 'raise' | 'severance' | 'overtime' | 'leave';
+
+const VALID_CALCULATOR_SECTIONS = new Set([
+  'issizlik',
+  'rapor-parasi',
+  'brut-net',
+  'zam',
+  'tazminat',
+  'mesai',
+  'yillik-izin',
+]);
 
 const SECTION_TO_TAB: Record<string, CalcTab> = {
   'brut-net': 'grossNet',
@@ -48,6 +60,19 @@ export const CalculatorsPage: React.FC = () => {
   const navigate = useNavigate();
   const { settings, country, countrySettings, updateCountrySettings, language, t } = useMesai();
   const activeTab: CalcTab | null = section ? SECTION_TO_TAB[section] ?? null : null;
+  const calcSessionSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!section || !VALID_CALCULATOR_SECTIONS.has(section)) return;
+    calcSessionSeqRef.current += 1;
+    const sessionId = `calc:${section}:${Date.now()}:${calcSessionSeqRef.current}`;
+    const enteredAt = Date.now();
+    return () => {
+      if (Date.now() - enteredAt >= 400) {
+        void adService.recordCompletedCalculatorSession(sessionId);
+      }
+    };
+  }, [section]);
 
   // 0. Brüt / Net Vergi Hesaplama State
   const [taxMode, setTaxMode] = useState<SalaryInputMode>(settings.salaryType ?? 'gross');
@@ -345,6 +370,8 @@ export const CalculatorsPage: React.FC = () => {
             );
           })}
         </div>
+
+        <AdBannerSlot slotId="calculators" />
       </div>
     );
   }
