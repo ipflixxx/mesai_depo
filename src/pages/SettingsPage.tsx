@@ -45,6 +45,7 @@ import { useMesai } from '../context/MesaiContext';
 import { COUNTRIES, CountryManager } from '../country/CountryManager';
 import { CurrencyManager } from '../country/CurrencyManager';
 import { AppLanguage, SUPPORTED_LANGUAGES, formatTemplate } from '../i18n';
+import { adService } from '../services/adService';
 import {
   CountryCode,
   CurrencyCode,
@@ -310,7 +311,7 @@ export const SettingsPage: React.FC = () => {
 
   const handlePDFReport = () => {
     const now = new Date();
-    exportMonthlyPDFReport(entries, settings, now.getFullYear(), now.getMonth(), language);
+    void exportMonthlyPDFReport(entries, settings, now.getFullYear(), now.getMonth(), language);
   };
 
   const handleCheckUpdate = async () => {
@@ -329,6 +330,28 @@ export const SettingsPage: React.FC = () => {
       setUpdateCheckMessage(
         formatTemplate(t.settings.upToDate, { version: res.currentVersionName })
       );
+    }
+  };
+
+  const versionTapCountRef = useRef(0);
+  const versionTapTimerRef = useRef<number | null>(null);
+  const handleVersionDiagnosticTap = () => {
+    if (!runtimeInfo.isNativeAndroid) return;
+    versionTapCountRef.current += 1;
+    if (versionTapTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(versionTapTimerRef.current);
+    }
+    if (versionTapCountRef.current >= 7) {
+      versionTapCountRef.current = 0;
+      versionTapTimerRef.current = null;
+      void adService.openAdInspector();
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      versionTapTimerRef.current = window.setTimeout(() => {
+        versionTapCountRef.current = 0;
+        versionTapTimerRef.current = null;
+      }, 3000);
     }
   };
 
@@ -1127,7 +1150,11 @@ export const SettingsPage: React.FC = () => {
                     </p>
                   </div>
                 </div>
-                <div className="text-end shrink-0">
+                <button
+                  type="button"
+                  onClick={handleVersionDiagnosticTap}
+                  className="text-end shrink-0 bg-transparent p-0 border-0"
+                >
                   <span className="block text-[10px] text-[#77827B] dark:text-[#929B95]">
                     {t.settingsCategories.versionTitle}
                   </span>
@@ -1137,7 +1164,7 @@ export const SettingsPage: React.FC = () => {
                   >
                     v{runtimeInfo.versionName} ({runtimeInfo.versionCode})
                   </span>
-                </div>
+                </button>
               </div>
 
               <div className="py-3 flex items-start gap-3">

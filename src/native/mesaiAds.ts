@@ -20,14 +20,36 @@ export interface NativeAdInitResult {
   error?: string;
 }
 
+export type AdErrorCategory =
+  | 'NO_FILL'
+  | 'NETWORK_ERROR'
+  | 'INVALID_REQUEST'
+  | 'INTERNAL_ERROR'
+  | 'APP_ID_MISSING'
+  | 'UNKNOWN';
+
 export interface NativeAdLoadResult {
   loaded: boolean;
   alreadyLoaded?: boolean;
+  errorCode?: number;
+  category?: AdErrorCategory;
+  domain?: string;
+  message?: string;
+  responseId?: string;
+  adUnitId?: string;
   reason?: string;
 }
 
 export interface NativeAdShowResult {
   shown: boolean;
+  errorCode?: number;
+  domain?: string;
+  reason?: string;
+}
+
+export interface NativeAdInspectorResult {
+  opened: boolean;
+  errorCode?: number;
   reason?: string;
 }
 
@@ -56,6 +78,12 @@ export interface NativeBannerLoadedEvent {
 
 export interface NativeBannerFailedEvent {
   loaded: boolean;
+  errorCode?: number;
+  category?: AdErrorCategory;
+  domain?: string;
+  message?: string;
+  responseId?: string;
+  adUnitId?: string;
   reason?: string;
 }
 
@@ -67,12 +95,17 @@ export interface MesaiAdsPlugin {
   showBanner(options: NativeBannerBoundsPayload): Promise<NativeBannerShowResult>;
   updateBannerBounds(options: Omit<NativeBannerBoundsPayload, 'adUnitId'>): Promise<void>;
   hideBanner(): Promise<void>;
+  openAdInspector(): Promise<NativeAdInspectorResult>;
   addListener(
     eventName: 'bannerAdLoaded',
     listenerFunc: (event: NativeBannerLoadedEvent) => void
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'bannerAdFailed',
+    listenerFunc: (event: NativeBannerFailedEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'interstitialAdFailed',
     listenerFunc: (event: NativeBannerFailedEvent) => void
   ): Promise<PluginListenerHandle>;
 }
@@ -169,16 +202,38 @@ export async function hideNativeBanner(): Promise<void> {
   }
 }
 
+export async function openNativeAdInspector(): Promise<NativeAdInspectorResult> {
+  if (!isNativeAndroidPlatform()) {
+    return { opened: false, reason: 'not_native_android' };
+  }
+  try {
+    return await MesaiAds.openAdInspector();
+  } catch (err) {
+    return {
+      opened: false,
+      reason: err instanceof Error ? err.message : 'ad_inspector_failed',
+    };
+  }
+}
+
 export async function registerNativeBannerListeners(handlers: {
   onLoaded: (event: NativeBannerLoadedEvent) => void;
   onFailed: (event: NativeBannerFailedEvent) => void;
+  onInterstitialFailed?: (event: NativeBannerFailedEvent) => void;
 }): Promise<(() => Promise<void>) | null> {
   if (!isNativeAndroidPlatform()) return null;
   try {
-    const loadedHandle = await MesaiAds.addListener('bannerAdLoaded', handlers.onLoaded);
-    const failedHandle = await MesaiAds.addListener('bannerAdFailed', handlers.onFailed);
+    const handles: PluginListenerHandle[] = [
+      await MesaiAds.addListener('bannerAdLoaded', handlers.onLoaded),
+      await MesaiAds.addListener('bannerAdFailed', handlers.onFailed),
+    ];
+    if (handlers.onInterstitialFailed) {
+      handles.push(
+        await MesaiAds.addListener('interstitialAdFailed', handlers.onInterstitialFailed)
+      );
+    }
     return async () => {
-      await Promise.allSettled([loadedHandle.remove(), failedHandle.remove()]);
+      await Promise.allSettled(handles.map((h) => h.remove()));
     };
   } catch {
     return null;

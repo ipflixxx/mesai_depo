@@ -37,6 +37,7 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({ slotId }) => {
   const rafRef = useRef<number | null>(null);
   const hasShownRef = useRef(false);
   const lastSentBoundsRef = useRef<string>('');
+  const prevSuppressedRef = useRef<boolean>(false);
   const [bannerState, setBannerState] = useState<BannerAdSnapshot>(() =>
     adService.getBannerSnapshot()
   );
@@ -49,14 +50,18 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({ slotId }) => {
     const width = Math.max(200, Math.round(rect.width || el.parentElement?.clientWidth || 320));
     const navEl = document.querySelector<HTMLElement>('[data-mesai-bottom-nav="true"]');
     const navTop = navEl ? navEl.getBoundingClientRect().top : window.innerHeight - 64;
+    const shellEl = document.querySelector<HTMLElement>('[data-mesai-app-shell="true"]');
+    const topSafe = shellEl
+      ? Math.max(0, Math.round(parseFloat(window.getComputedStyle(shellEl).paddingTop) || 0))
+      : 0;
 
     return {
       x: Math.round(rect.left),
       y: Math.round(rect.top),
       width,
       viewportWidth: Math.round(window.innerWidth || 360),
-      viewportTopSafe: 0,
-      viewportBottomSafe: Math.max(0, Math.round(navTop)),
+      viewportTopSafe: topSafe,
+      viewportBottomSafe: Math.max(topSafe, Math.round(navTop)),
     };
   }, []);
 
@@ -66,7 +71,7 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({ slotId }) => {
       const bounds = measureBounds();
       if (!bounds) return;
 
-      const sig = `${bounds.x}:${bounds.y}:${bounds.width}:${bounds.viewportWidth}:${bounds.viewportBottomSafe}`;
+      const sig = `${bounds.x}:${bounds.y}:${bounds.width}:${bounds.viewportWidth}:${bounds.viewportTopSafe}:${bounds.viewportBottomSafe}`;
       if (!forceShow && hasShownRef.current) {
         if (sig === lastSentBoundsRef.current) return;
         lastSentBoundsRef.current = sig;
@@ -100,10 +105,18 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({ slotId }) => {
     observer.observe(document.body, { childList: true, subtree: true });
     updateDomModalSuppression();
 
-    const baseViewportHeight = window.visualViewport?.height ?? window.innerHeight;
+    let baseViewportHeight = window.visualViewport?.height ?? window.innerHeight;
+    let baseViewportWidth = window.innerWidth;
     const updateKeyboardSuppression = () => {
-      const activeKeyboardFocus = isTextEditableElement(document.activeElement);
+      const currentWidth = window.innerWidth;
       const vvHeight = window.visualViewport?.height ?? window.innerHeight;
+      const activeKeyboardFocus = isTextEditableElement(document.activeElement);
+      if (Math.abs(currentWidth - baseViewportWidth) > 20) {
+        baseViewportWidth = currentWidth;
+        baseViewportHeight = vvHeight;
+      } else if (!activeKeyboardFocus && vvHeight > baseViewportHeight) {
+        baseViewportHeight = vvHeight;
+      }
       const viewportShrunk = baseViewportHeight > 0 && vvHeight < baseViewportHeight * 0.78;
       setBannerSuppressed(`keyboard:${slotId}`, activeKeyboardFocus || viewportShrunk);
     };
@@ -146,7 +159,7 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({ slotId }) => {
     scheduleSync(true);
 
     const handleScrollOrResize = () => scheduleSync(false);
-    window.addEventListener('scroll', handleScrollOrResize, { passive: true });
+    window.addEventListener('scroll', handleScrollOrResize, { passive: true, capture: true });
     window.addEventListener('resize', handleScrollOrResize, { passive: true });
 
     let resizeObserver: ResizeObserver | null = null;
@@ -160,19 +173,21 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({ slotId }) => {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
-      window.removeEventListener('scroll', handleScrollOrResize);
+      window.removeEventListener('scroll', handleScrollOrResize, true);
       window.removeEventListener('resize', handleScrollOrResize);
       resizeObserver?.disconnect();
       void hideAdaptiveBannerForSlot(slotId);
     };
   }, [adsActive, slotId, syncBounds]);
 
-  // Re-sync coordinates whenever loaded height or suppression state flips
+  // Re-sync coordinates whenever loaded height changes or suppression lifts
   useEffect(() => {
     if (!adsActive) return;
-    if (!bannerState.suppressed) {
+    const wasSuppressed = prevSuppressedRef.current;
+    prevSuppressedRef.current = bannerState.suppressed;
+    if (!bannerState.suppressed && hasShownRef.current) {
       const id = window.requestAnimationFrame(() => {
-        syncBounds(true);
+        syncBounds(wasSuppressed);
       });
       return () => window.cancelAnimationFrame(id);
     }

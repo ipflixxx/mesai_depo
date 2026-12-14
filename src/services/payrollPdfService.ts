@@ -17,7 +17,7 @@ import {
   getEffectiveWorkdays,
   getTodayDateString,
 } from '../utils/calculations';
-import { blobToBase64, wrapJpegInPdf } from '../utils/exportUtils';
+import { blobToBase64, canvasToJpegBytes, releaseCanvasMemory, wrapJpegInPdf } from '../utils/exportUtils';
 
 function countPlannedWorkdaysInMonth(
   year: number,
@@ -244,10 +244,10 @@ export function buildPayrollFileName(year: number, monthZeroIndexed: number): st
   return `mesai-bordro-${monthPrefix}.pdf`;
 }
 
-export function renderPayrollPdfDocument(
+export async function renderPayrollPdfDocument(
   report: PayrollReportData,
   lang: AppLanguage = 'tr'
-): { previewDataUrl: string; pdfBlob: Blob; fileName: string } | null {
+): Promise<{ previewDataUrl: string; pdfBlob: Blob; fileName: string } | null> {
   if (typeof document === 'undefined') return null;
 
   const t = getTranslations(lang);
@@ -260,9 +260,13 @@ export function renderPayrollPdfDocument(
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  if (!ctx) {
+    releaseCanvasMemory(canvas);
+    return null;
+  }
 
-  ctx.direction = isRtl ? 'rtl' : 'ltr';
+  try {
+    ctx.direction = isRtl ? 'rtl' : 'ltr';
 
   // Clean corporate A4 white surface
   ctx.fillStyle = '#FFFFFF';
@@ -550,17 +554,17 @@ export function renderPayrollPdfDocument(
   ctx.textAlign = isRtl ? 'right' : 'left';
   ctx.fillText(t.payroll.pdfFooterDisclaimer, isRtl ? width - 72 : 72, height - 58, width - 144);
 
-  const previewDataUrl = canvas.toDataURL('image/jpeg', 0.92);
-  const base64 = previewDataUrl.split(',')[1];
-  const binaryStr = atob(base64);
-  const imgBytes = new Uint8Array(binaryStr.length);
-  for (let i = 0; i < binaryStr.length; i++) {
-    imgBytes[i] = binaryStr.charCodeAt(i);
-  }
-  const pdfBlob = wrapJpegInPdf(imgBytes, width, height);
-  const fileName = buildPayrollFileName(report.year, report.month);
+    const { bytes: imgBytes, previewUrl: previewDataUrl } = await canvasToJpegBytes(canvas, {
+      quality: 0.9,
+      includePreviewUrl: true,
+    });
+    const pdfBlob = wrapJpegInPdf(imgBytes, width, height);
+    const fileName = buildPayrollFileName(report.year, report.month);
 
-  return { previewDataUrl, pdfBlob, fileName };
+    return { previewDataUrl, pdfBlob, fileName };
+  } finally {
+    releaseCanvasMemory(canvas);
+  }
 }
 
 export async function savePayrollPdfToDevice(

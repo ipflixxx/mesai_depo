@@ -1,9 +1,13 @@
 package com.mesai.app;
 
 import android.app.Activity;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -26,6 +30,7 @@ import com.google.android.gms.ads.AdView;
 import com.google.android.gms.ads.FullScreenContentCallback;
 import com.google.android.gms.ads.LoadAdError;
 import com.google.android.gms.ads.MobileAds;
+import com.google.android.gms.ads.ResponseInfo;
 import com.google.android.gms.ads.interstitial.InterstitialAd;
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback;
 
@@ -34,7 +39,9 @@ import java.util.List;
 
 @CapacitorPlugin(name = "MesaiAds")
 public class MesaiAdsPlugin extends Plugin {
+    private static final String TAG = "MesaiAds";
     private static final String TEST_UNIT_PREFIX = "ca-app-pub-3940256099942544/";
+    private static final long INTERSTITIAL_RETRY_COOLDOWN_MS = 15_000L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final List<PluginCall> pendingInitCalls = new ArrayList<>();
@@ -44,6 +51,8 @@ public class MesaiAdsPlugin extends Plugin {
     private boolean isLoading = false;
     private boolean isShowing = false;
     private boolean isInForeground = false;
+    private boolean memoryCallbackRegistered = false;
+    private long lastInterstitialFailedAtMs = 0L;
 
     private InterstitialAd loadedInterstitial = null;
     private PluginCall pendingShowCall = null;
@@ -69,9 +78,51 @@ public class MesaiAdsPlugin extends Plugin {
     private float lastViewportTopSafeCss = 0f;
     private float lastViewportBottomSafeCss = 800f;
 
+    private final ComponentCallbacks2 memoryCallbacks = new ComponentCallbacks2() {
+        @Override
+        public void onTrimMemory(int level) {
+            mainHandler.post(() -> handleMemoryTrim(level));
+        }
+
+        @Override
+        public void onConfigurationChanged(@NonNull Configuration newConfig) {
+            // Bounds updates are handled through JS ResizeObserver / viewport sync
+        }
+
+        @Override
+        public void onLowMemory() {
+            mainHandler.post(() -> handleMemoryTrim(ComponentCallbacks2.TRIM_MEMORY_COMPLETE));
+        }
+    };
+
+    private void handleMemoryTrim(int level) {
+        if (!isInForeground && level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            if (bannerView != null) {
+                Log.d(TAG, "Trimming offscreen banner AdView (level=" + level + ")");
+                destroyBannerInternal();
+            }
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+                || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            if (!isShowing && loadedInterstitial != null) {
+                Log.d(TAG, "Releasing cached interstitial ad under memory pressure (level=" + level + ")");
+                loadedInterstitial.setFullScreenContentCallback(null);
+                loadedInterstitial = null;
+            }
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE && !isInForeground) {
+                destroyBannerInternal();
+            }
+        }
+    }
+
     @Override
     public void load() {
         super.load();
+        Context appContext = getContext() != null ? getContext().getApplicationContext() : null;
+        if (appContext != null && !memoryCallbackRegistered) {
+            appContext.registerComponentCallbacks(memoryCallbacks);
+            memoryCallbackRegistered = true;
+        }
         mainHandler.post(() -> isInForeground = true);
     }
 
@@ -91,9 +142,14 @@ public class MesaiAdsPlugin extends Plugin {
             isInForeground = true;
             if (bannerView != null) {
                 bannerView.resume();
+            } else if (bannerRequestedVisible && isInitialized && !isBannerLoading) {
+                loadOrShowBannerInternal();
             }
             applyBannerBounds();
-            if (isInitialized && loadedInterstitial == null && !isLoading && !isShowing) {
+            boolean retryCooldownElapsed =
+                lastInterstitialFailedAtMs == 0L
+                    || (SystemClock.elapsedRealtime() - lastInterstitialFailedAtMs) >= INTERSTITIAL_RETRY_COOLDOWN_MS;
+            if (isInitialized && loadedInterstitial == null && !isLoading && !isShowing && retryCooldownElapsed) {
                 loadInterstitialInternal(null);
             }
         });
@@ -122,6 +178,14 @@ public class MesaiAdsPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        if (memoryCallbackRegistered && getContext() != null) {
+            try {
+                getContext().getApplicationContext().unregisterComponentCallbacks(memoryCallbacks);
+            } catch (Exception ignored) {
+                // Keep cleanup safe
+            }
+            memoryCallbackRegistered = false;
+        }
         mainHandler.post(() -> {
             isInForeground = false;
             isLoading = false;
@@ -161,6 +225,57 @@ public class MesaiAdsPlugin extends Plugin {
     @PluginMethod
     public void getAdConfig(PluginCall call) {
         mainHandler.post(() -> call.resolve(buildStatusPayload()));
+    }
+
+    @PluginMethod
+    public void openAdInspector(PluginCall call) {
+        mainHandler.post(() -> {
+            Activity activity = getActivity();
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+                JSObject res = new JSObject();
+                res.put("opened", false);
+                res.put("reason", "activity_unavailable");
+                call.resolve(res);
+                return;
+            }
+            ensureSdkInitialized(null);
+            Context appContext = getContext() != null
+                ? getContext().getApplicationContext()
+                : activity.getApplicationContext();
+            try {
+                MobileAds.openAdInspector(appContext, adInspectorError ->
+                    mainHandler.post(() -> {
+                        JSObject res = new JSObject();
+                        if (adInspectorError != null) {
+                            Log.w(
+                                TAG,
+                                "AdInspector error: code="
+                                    + adInspectorError.getCode()
+                                    + " msg="
+                                    + adInspectorError.getMessage()
+                            );
+                            res.put("opened", false);
+                            res.put("errorCode", adInspectorError.getCode());
+                            res.put(
+                                "reason",
+                                adInspectorError.getMessage() != null
+                                    ? adInspectorError.getMessage()
+                                    : "ad_inspector_error"
+                            );
+                        } else {
+                            res.put("opened", true);
+                        }
+                        call.resolve(res);
+                    })
+                );
+            } catch (Exception e) {
+                Log.w(TAG, "AdInspector launch exception: " + e.getMessage());
+                JSObject res = new JSObject();
+                res.put("opened", false);
+                res.put("reason", e.getMessage() != null ? e.getMessage() : "ad_inspector_exception");
+                call.resolve(res);
+            }
+        });
     }
 
     @PluginMethod
@@ -214,11 +329,13 @@ public class MesaiAdsPlugin extends Plugin {
         }
 
         isInitializing = true;
+        Log.d(TAG, "Initializing MobileAds SDK (env=" + BuildConfig.ADMOB_ENV + ", testMode=" + BuildConfig.ADMOB_IS_TEST_MODE + ")");
         try {
             MobileAds.initialize(appContext, initializationStatus ->
                 mainHandler.post(() -> {
                     isInitializing = false;
                     isInitialized = true;
+                    Log.d(TAG, "MobileAds SDK initialized successfully.");
 
                     JSObject ret = new JSObject();
                     ret.put("initialized", true);
@@ -243,6 +360,7 @@ public class MesaiAdsPlugin extends Plugin {
             isInitializing = false;
             isInitialized = false;
             pendingBannerLoadAfterInit = false;
+            Log.e(TAG, "MobileAds SDK initialization failed: " + e.getMessage());
             JSObject err = new JSObject();
             err.put("initialized", false);
             err.put("environment", BuildConfig.ADMOB_ENV);
@@ -307,7 +425,10 @@ public class MesaiAdsPlugin extends Plugin {
             }
 
             if (loadedInterstitial == null) {
-                if (!isLoading) {
+                boolean retryCooldownElapsed =
+                    lastInterstitialFailedAtMs == 0L
+                        || (SystemClock.elapsedRealtime() - lastInterstitialFailedAtMs) >= INTERSTITIAL_RETRY_COOLDOWN_MS;
+                if (!isLoading && retryCooldownElapsed) {
                     loadInterstitialInternal(null);
                 }
                 JSObject ret = new JSObject();
@@ -356,9 +477,20 @@ public class MesaiAdsPlugin extends Plugin {
                         isShowing = false;
                         adToShow.setFullScreenContentCallback(null);
                         applyBannerBounds();
+                        Log.w(
+                            TAG,
+                            "Interstitial failed to show: code="
+                                + adError.getCode()
+                                + " domain="
+                                + adError.getDomain()
+                                + " message="
+                                + adError.getMessage()
+                        );
                         if (pendingShowCall != null) {
                             JSObject ret = new JSObject();
                             ret.put("shown", false);
+                            ret.put("errorCode", adError.getCode());
+                            ret.put("domain", adError.getDomain());
                             ret.put("reason", adError.getMessage());
                             pendingShowCall.resolve(ret);
                             pendingShowCall = null;
@@ -531,6 +663,15 @@ public class MesaiAdsPlugin extends Plugin {
                     isBannerLoading = false;
                     isBannerLoaded = true;
                     lastBannerHeightCss = bannerAdHeightPx / currentScale;
+                    Log.d(
+                        TAG,
+                        "Banner loaded: unit="
+                            + activeBannerAdUnitId
+                            + " widthDp="
+                            + loadedBannerWidthDp
+                            + " heightCss="
+                            + lastBannerHeightCss
+                    );
                     applyBannerBounds();
 
                     JSObject event = new JSObject();
@@ -550,9 +691,18 @@ public class MesaiAdsPlugin extends Plugin {
                     lastBannerHeightCss = 0f;
                     applyBannerBounds();
 
-                    JSObject event = new JSObject();
-                    event.put("loaded", false);
-                    event.put("reason", loadAdError.getMessage());
+                    JSObject event = buildLoadAdErrorPayload(loadAdError, activeBannerAdUnitId);
+                    Log.w(
+                        TAG,
+                        "Banner failed to load: code="
+                            + loadAdError.getCode()
+                            + " category="
+                            + classifyAdErrorCode(loadAdError.getCode())
+                            + " domain="
+                            + loadAdError.getDomain()
+                            + " message="
+                            + loadAdError.getMessage()
+                    );
                     notifyListeners("bannerAdFailed", event);
                 });
             }
@@ -572,14 +722,20 @@ public class MesaiAdsPlugin extends Plugin {
         bannerClipContainer.setVisibility(View.GONE);
 
         try {
+            Log.d(TAG, "Loading adaptive banner: unit=" + activeBannerAdUnitId + " widthDp=" + targetWidthDp);
             adView.loadAd(new AdRequest.Builder().build());
         } catch (Exception e) {
             isBannerLoading = false;
             isBannerLoaded = false;
             lastBannerHeightCss = 0f;
             applyBannerBounds();
+            Log.e(TAG, "Banner load exception: " + e.getMessage());
             JSObject event = new JSObject();
             event.put("loaded", false);
+            event.put("errorCode", -1);
+            event.put("category", "UNKNOWN");
+            event.put("domain", "app.exception");
+            event.put("message", e.getMessage() != null ? e.getMessage() : "banner_load_exception");
             event.put("reason", e.getMessage() != null ? e.getMessage() : "banner_load_exception");
             notifyListeners("bannerAdFailed", event);
         }
@@ -600,6 +756,8 @@ public class MesaiAdsPlugin extends Plugin {
             bannerClipContainer = new FrameLayout(webView.getContext());
             bannerClipContainer.setClipChildren(true);
             bannerClipContainer.setClipToPadding(true);
+            bannerClipContainer.setClickable(false);
+            bannerClipContainer.setFocusable(false);
             bannerClipContainer.setVisibility(View.GONE);
             ViewGroup.MarginLayoutParams rootParams = new ViewGroup.MarginLayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -659,6 +817,7 @@ public class MesaiAdsPlugin extends Plugin {
         clipLp.leftMargin = 0;
         bannerClipContainer.setLayoutParams(clipLp);
         bannerClipContainer.setVisibility(View.VISIBLE);
+        bannerClipContainer.bringToFront();
 
         float slotWidthPx = lastWidthCss * scale;
         int horizontalOffsetPx = Math.max(0, Math.round((slotWidthPx - bannerAdWidthPx) / 2f));
@@ -673,6 +832,9 @@ public class MesaiAdsPlugin extends Plugin {
         bannerLp.gravity = Gravity.TOP | Gravity.START;
         bannerView.setLayoutParams(bannerLp);
         bannerView.setVisibility(View.VISIBLE);
+        bannerClipContainer.requestLayout();
+        bannerView.requestLayout();
+        bannerView.invalidate();
     }
 
     private void destroyBannerInternal() {
@@ -734,6 +896,7 @@ public class MesaiAdsPlugin extends Plugin {
 
         isLoading = true;
         try {
+            Log.d(TAG, "Loading interstitial ad: unit=" + activeAdUnitId);
             AdRequest adRequest = new AdRequest.Builder().build();
             InterstitialAd.load(
                 appContext,
@@ -744,7 +907,9 @@ public class MesaiAdsPlugin extends Plugin {
                     public void onAdLoaded(@NonNull InterstitialAd interstitialAd) {
                         mainHandler.post(() -> {
                             isLoading = false;
+                            lastInterstitialFailedAtMs = 0L;
                             loadedInterstitial = interstitialAd;
+                            Log.d(TAG, "Interstitial ad loaded: unit=" + activeAdUnitId);
                             if (optionalCall != null) {
                                 JSObject ret = new JSObject();
                                 ret.put("loaded", true);
@@ -758,11 +923,24 @@ public class MesaiAdsPlugin extends Plugin {
                         mainHandler.post(() -> {
                             isLoading = false;
                             loadedInterstitial = null;
+                            lastInterstitialFailedAtMs = SystemClock.elapsedRealtime();
+
+                            JSObject errorPayload = buildLoadAdErrorPayload(loadAdError, activeAdUnitId);
+                            Log.w(
+                                TAG,
+                                "Interstitial failed to load: code="
+                                    + loadAdError.getCode()
+                                    + " category="
+                                    + classifyAdErrorCode(loadAdError.getCode())
+                                    + " domain="
+                                    + loadAdError.getDomain()
+                                    + " message="
+                                    + loadAdError.getMessage()
+                            );
+                            notifyListeners("interstitialAdFailed", errorPayload);
+
                             if (optionalCall != null) {
-                                JSObject ret = new JSObject();
-                                ret.put("loaded", false);
-                                ret.put("reason", loadAdError.getMessage());
-                                optionalCall.resolve(ret);
+                                optionalCall.resolve(errorPayload);
                             }
                         });
                     }
@@ -771,13 +949,59 @@ public class MesaiAdsPlugin extends Plugin {
         } catch (Exception e) {
             isLoading = false;
             loadedInterstitial = null;
+            lastInterstitialFailedAtMs = SystemClock.elapsedRealtime();
+            Log.e(TAG, "Interstitial load exception: " + e.getMessage());
+            JSObject errPayload = new JSObject();
+            errPayload.put("loaded", false);
+            errPayload.put("errorCode", -1);
+            errPayload.put("category", "UNKNOWN");
+            errPayload.put("domain", "app.exception");
+            errPayload.put("message", e.getMessage() != null ? e.getMessage() : "load_exception");
+            errPayload.put("reason", e.getMessage() != null ? e.getMessage() : "load_exception");
+            notifyListeners("interstitialAdFailed", errPayload);
             if (optionalCall != null) {
-                JSObject ret = new JSObject();
-                ret.put("loaded", false);
-                ret.put("reason", e.getMessage() != null ? e.getMessage() : "load_exception");
-                optionalCall.resolve(ret);
+                optionalCall.resolve(errPayload);
             }
         }
+    }
+
+    private String classifyAdErrorCode(int errorCode) {
+        switch (errorCode) {
+            case AdRequest.ERROR_CODE_INTERNAL_ERROR:
+                return "INTERNAL_ERROR";
+            case AdRequest.ERROR_CODE_INVALID_REQUEST:
+                return "INVALID_REQUEST";
+            case AdRequest.ERROR_CODE_NETWORK_ERROR:
+                return "NETWORK_ERROR";
+            case AdRequest.ERROR_CODE_NO_FILL:
+            case AdRequest.ERROR_CODE_MEDIATION_NO_FILL:
+                return "NO_FILL";
+            case AdRequest.ERROR_CODE_APP_ID_MISSING:
+                return "APP_ID_MISSING";
+            default:
+                return "UNKNOWN";
+        }
+    }
+
+    private JSObject buildLoadAdErrorPayload(@NonNull LoadAdError loadAdError, String adUnitId) {
+        JSObject payload = new JSObject();
+        int code = loadAdError.getCode();
+        String message = loadAdError.getMessage() != null ? loadAdError.getMessage() : "";
+        String domain = loadAdError.getDomain() != null ? loadAdError.getDomain() : "";
+        ResponseInfo responseInfo = loadAdError.getResponseInfo();
+        String responseId = (responseInfo != null && responseInfo.getResponseId() != null)
+            ? responseInfo.getResponseId()
+            : "";
+
+        payload.put("loaded", false);
+        payload.put("errorCode", code);
+        payload.put("category", classifyAdErrorCode(code));
+        payload.put("domain", domain);
+        payload.put("message", message);
+        payload.put("responseId", responseId);
+        payload.put("adUnitId", adUnitId != null ? adUnitId : "");
+        payload.put("reason", message);
+        return payload;
     }
 
     private String resolveSafeInterstitialAdUnitId(String requestedAdUnitId) {

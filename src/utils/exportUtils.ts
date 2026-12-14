@@ -11,6 +11,18 @@ import {
 } from './calculations';
 
 export async function blobToBase64(blob: Blob): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = result.indexOf(',');
+        resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.onerror = () => reject(reader.error ?? new Error('FileReader base64 failed'));
+      reader.readAsDataURL(blob);
+    });
+  }
   const buffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
   const chunkSize = 0x8000;
@@ -20,6 +32,63 @@ export async function blobToBase64(blob: Blob): Promise<string> {
     binary += String.fromCharCode(...chunk);
   }
   return btoa(binary);
+}
+
+export function releaseCanvasMemory(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  try {
+    canvas.width = 0;
+    canvas.height = 0;
+  } catch {
+    // Ignore cleanup errors on detached/mock canvases
+  }
+}
+
+export function revokePreviewObjectUrl(url: string | null | undefined): void {
+  if (!url || !url.startsWith('blob:')) return;
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore revoke errors
+    }
+  }
+}
+
+export async function canvasToJpegBytes(
+  canvas: HTMLCanvasElement,
+  options?: { quality?: number; includePreviewUrl?: boolean }
+): Promise<{ bytes: Uint8Array; previewUrl: string }> {
+  const quality = options?.quality ?? 0.9;
+  const includePreviewUrl = options?.includePreviewUrl ?? false;
+
+  if (typeof canvas.toBlob === 'function') {
+    const jpegBlob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', quality);
+    });
+    if (jpegBlob) {
+      const buffer = await jpegBlob.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      let previewUrl = '';
+      if (includePreviewUrl) {
+        if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          previewUrl = URL.createObjectURL(jpegBlob);
+        } else {
+          previewUrl = `data:image/jpeg;base64,${await blobToBase64(jpegBlob)}`;
+        }
+      }
+      return { bytes, previewUrl };
+    }
+  }
+
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  const base64 = dataUrl.split(',')[1] ?? '';
+  const binaryStr = atob(base64);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  return { bytes, previewUrl: includePreviewUrl ? dataUrl : '' };
 }
 
 function triggerDownload(blob: Blob, filename: string) {
@@ -136,7 +205,7 @@ export function parseAndValidateBackup(
  * Generates a real downloadable A4 PDF file (PDF 1.4 spec) containing a crisp 2x rendered
  * Turkish-character-safe financial & overtime report using Canvas -> JPEG -> PDF wrapper.
  */
-export function exportMonthlyPDFReport(
+export async function exportMonthlyPDFReport(
   entries: WorkEntry[],
   settings: UserSettings,
   year: number,
@@ -171,9 +240,13 @@ export function exportMonthlyPDFReport(
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) {
+    releaseCanvasMemory(canvas);
+    return;
+  }
 
-  ctx.direction = isRtl ? 'rtl' : 'ltr';
+  try {
+    ctx.direction = isRtl ? 'rtl' : 'ltr';
 
   // Background
   ctx.fillStyle = '#FFFFFF';
@@ -346,16 +419,15 @@ export function exportMonthlyPDFReport(
     settings.salaryType === 'gross' ? t.export.pdfGrossNote : t.export.pdfPrivacyNote;
   ctx.fillText(note, isRtl ? width - 72 : 72, height - 64);
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-  const base64 = dataUrl.split(',')[1];
-  const binaryStr = atob(base64);
-  const imgBytes = new Uint8Array(binaryStr.length);
-  for (let i = 0; i < binaryStr.length; i++) {
-    imgBytes[i] = binaryStr.charCodeAt(i);
+    const { bytes: imgBytes } = await canvasToJpegBytes(canvas, {
+      quality: 0.9,
+      includePreviewUrl: false,
+    });
+    const pdfBlob = wrapJpegInPdf(imgBytes, width, height);
+    triggerDownload(pdfBlob, `mesai-report-${monthPrefix}.pdf`);
+  } finally {
+    releaseCanvasMemory(canvas);
   }
-
-  const pdfBlob = wrapJpegInPdf(imgBytes, width, height);
-  triggerDownload(pdfBlob, `mesai-report-${monthPrefix}.pdf`);
 }
 
 export function wrapJpegInPdf(jpegBytes: Uint8Array, imgW: number, imgH: number): Blob {

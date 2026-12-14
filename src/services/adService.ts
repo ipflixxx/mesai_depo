@@ -7,10 +7,15 @@ import {
   resolveAdMobConfig,
 } from '../config/adConfig';
 import {
+  AdErrorCategory,
+  NativeAdInspectorResult,
   NativeAdShowResult,
   NativeBannerBoundsPayload,
+  NativeBannerFailedEvent,
+  NativeBannerShowResult,
   hideNativeBanner,
   initializeNativeAds,
+  openNativeAdInspector,
   preloadNativeInterstitial,
   registerNativeBannerListeners,
   showNativeBanner,
@@ -58,11 +63,21 @@ export interface CalculatorAdOutcome {
   reason?: string;
 }
 
+export interface BannerAdErrorDiagnostic {
+  code?: number;
+  category: AdErrorCategory;
+  domain?: string;
+  message?: string;
+  responseId?: string;
+  timestamp: number;
+}
+
 export interface BannerAdSnapshot {
   loaded: boolean;
   heightCss: number;
   suppressed: boolean;
   activeSlotId: string | null;
+  lastError?: BannerAdErrorDiagnostic | null;
 }
 
 export interface AdServiceNativeHooks {
@@ -70,6 +85,10 @@ export interface AdServiceNativeHooks {
   initAds?: (interstitialId: string, bannerId: string) => Promise<boolean>;
   preloadInterstitial?: () => Promise<void>;
   showInterstitial?: () => Promise<NativeAdShowResult>;
+  showBanner?: (payload: NativeBannerBoundsPayload) => Promise<NativeBannerShowResult>;
+  updateBannerBounds?: (payload: Omit<NativeBannerBoundsPayload, 'adUnitId'>) => Promise<void>;
+  hideBanner?: () => Promise<void>;
+  openAdInspector?: () => Promise<NativeAdInspectorResult>;
 }
 
 const DEFAULT_PERSISTENT_STATE: PersistentAdState = {
@@ -78,6 +97,9 @@ const DEFAULT_PERSISTENT_STATE: PersistentAdState = {
   calculatorSessionCount: 0,
   lastInterstitialShownAt: 0,
 };
+
+const TRANSIENT_RETRY_DELAYS_MS = [15_000, 30_000, 60_000] as const;
+const NO_FILL_RETRY_DELAYS_MS = [30_000, 60_000] as const;
 
 let hasInitializedSdk = false;
 let initPromise: Promise<boolean> | null = null;
@@ -93,11 +115,71 @@ const bannerSnapshot: BannerAdSnapshot = {
   heightCss: 0,
   suppressed: false,
   activeSlotId: null,
+  lastError: null,
 };
 const suppressionSources = new Set<string>();
 const bannerListeners = new Set<(snapshot: BannerAdSnapshot) => void>();
 let bannerNativeListenersRegistered = false;
 let bannerNativeListenerCleanup: (() => Promise<void>) | null = null;
+let bannerRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let bannerRetryAttempt = 0;
+let lastBannerBounds: Omit<NativeBannerBoundsPayload, 'adUnitId' | 'visible'> | null = null;
+let recoveryListenersBound = false;
+
+export function classifyAdErrorCategory(
+  errorCode?: number,
+  reasonOrCategory?: string
+): AdErrorCategory {
+  if (
+    reasonOrCategory === 'NO_FILL' ||
+    reasonOrCategory === 'NETWORK_ERROR' ||
+    reasonOrCategory === 'INVALID_REQUEST' ||
+    reasonOrCategory === 'INTERNAL_ERROR' ||
+    reasonOrCategory === 'APP_ID_MISSING'
+  ) {
+    return reasonOrCategory;
+  }
+  switch (errorCode) {
+    case 0:
+      return 'INTERNAL_ERROR';
+    case 1:
+      return 'INVALID_REQUEST';
+    case 2:
+      return 'NETWORK_ERROR';
+    case 3:
+    case 9:
+      return 'NO_FILL';
+    case 8:
+      return 'APP_ID_MISSING';
+    default:
+      break;
+  }
+  const msg = (reasonOrCategory || '').toLowerCase();
+  if (msg.includes('no fill') || msg.includes('no ad config')) return 'NO_FILL';
+  if (msg.includes('network')) return 'NETWORK_ERROR';
+  if (msg.includes('invalid')) return 'INVALID_REQUEST';
+  if (msg.includes('internal')) return 'INTERNAL_ERROR';
+  return 'UNKNOWN';
+}
+
+export function computeBannerRetryDelayMs(
+  failedAttempt: number,
+  category: AdErrorCategory
+): number | null {
+  if (!Number.isInteger(failedAttempt) || failedAttempt < 1) return null;
+  if (category === 'INVALID_REQUEST' || category === 'APP_ID_MISSING') {
+    return null;
+  }
+  const table = category === 'NO_FILL' ? NO_FILL_RETRY_DELAYS_MS : TRANSIENT_RETRY_DELAYS_MS;
+  return failedAttempt <= table.length ? table[failedAttempt - 1] : null;
+}
+
+function clearBannerRetryTimer(): void {
+  if (bannerRetryTimer !== null) {
+    clearTimeout(bannerRetryTimer);
+    bannerRetryTimer = null;
+  }
+}
 
 function notifyBannerListeners(): void {
   const copy: BannerAdSnapshot = { ...bannerSnapshot };
@@ -236,9 +318,15 @@ export async function initAdsIfNeeded(): Promise<boolean> {
   initPromise = initializeNativeAds(config.interstitialAdUnitId, config.bannerAdUnitId)
     .then((res) => {
       hasInitializedSdk = Boolean(res.initialized);
+      if (!hasInitializedSdk && res.error) {
+        console.warn('[MesaiAds] SDK init failed:', res.error);
+      }
       return hasInitializedSdk;
     })
-    .catch(() => false)
+    .catch((err) => {
+      console.warn('[MesaiAds] SDK init exception:', err instanceof Error ? err.message : err);
+      return false;
+    })
     .finally(() => {
       initPromise = null;
     });
@@ -308,6 +396,16 @@ async function tryShowInterstitial(
 
     if (result.shown) {
       recordLastInterstitialShownAt(nowMs);
+    } else if (result.reason && result.reason !== 'already_showing') {
+      console.warn(
+        '[MesaiAds] Interstitial not shown:',
+        JSON.stringify({
+          source,
+          code: result.errorCode,
+          domain: result.domain,
+          reason: result.reason,
+        })
+      );
     }
 
     return {
@@ -317,7 +415,11 @@ async function tryShowInterstitial(
       shown: result.shown,
       reason: result.reason,
     };
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[MesaiAds] Interstitial unexpected error:',
+      err instanceof Error ? err.message : String(err)
+    );
     return { source, count, shouldShow: true, shown: false, reason: 'unexpected_error' };
   } finally {
     isShowInFlight = false;
@@ -402,19 +504,117 @@ export async function recordCompletedCalculatorSession(
 // Adaptive Banner controller
 // ---------------------------------------------------------------------------
 
+function handleNativeBannerLoaded(heightCss: number): void {
+  clearBannerRetryTimer();
+  bannerRetryAttempt = 0;
+  bannerSnapshot.loaded = Boolean(heightCss > 0);
+  bannerSnapshot.heightCss = bannerSnapshot.loaded ? Math.ceil(heightCss) : 0;
+  bannerSnapshot.lastError = null;
+  notifyBannerListeners();
+}
+
+function handleNativeBannerFailed(event: NativeBannerFailedEvent): void {
+  const category = classifyAdErrorCategory(event.errorCode, event.category || event.message || event.reason);
+  const diagnostic: BannerAdErrorDiagnostic = {
+    code: event.errorCode,
+    category,
+    domain: event.domain,
+    message: event.message || event.reason,
+    responseId: event.responseId,
+    timestamp: Date.now(),
+  };
+
+  console.warn('[MesaiAds] Banner failed to load:', JSON.stringify(diagnostic));
+
+  bannerSnapshot.loaded = false;
+  bannerSnapshot.heightCss = 0;
+  bannerSnapshot.lastError = diagnostic;
+  notifyBannerListeners();
+
+  scheduleBannerRetryIfEligible(category);
+}
+
+function handleNativeInterstitialFailed(event: NativeBannerFailedEvent): void {
+  const category = classifyAdErrorCategory(event.errorCode, event.category || event.message || event.reason);
+  console.warn(
+    '[MesaiAds] Interstitial failed to load:',
+    JSON.stringify({
+      code: event.errorCode,
+      category,
+      domain: event.domain,
+      message: event.message || event.reason,
+      responseId: event.responseId,
+    })
+  );
+}
+
+function scheduleBannerRetryIfEligible(category: AdErrorCategory): void {
+  clearBannerRetryTimer();
+  if (!bannerSnapshot.activeSlotId || bannerSnapshot.suppressed || !lastBannerBounds) {
+    return;
+  }
+  bannerRetryAttempt += 1;
+  const delayMs = computeBannerRetryDelayMs(bannerRetryAttempt, category);
+  if (delayMs === null) {
+    return;
+  }
+  const scheduledSlotId = bannerSnapshot.activeSlotId;
+  bannerRetryTimer = setTimeout(() => {
+    bannerRetryTimer = null;
+    if (
+      bannerSnapshot.activeSlotId === scheduledSlotId &&
+      !bannerSnapshot.suppressed &&
+      !bannerSnapshot.loaded &&
+      lastBannerBounds
+    ) {
+      void showAdaptiveBannerForSlot(scheduledSlotId, lastBannerBounds);
+    }
+  }, delayMs);
+}
+
+function handleOnlineOrForegroundRecovery(): void {
+  if (!checkIsNativeAndroid()) return;
+  if (!bannerSnapshot.activeSlotId || bannerSnapshot.suppressed || bannerSnapshot.loaded) {
+    return;
+  }
+  if (!lastBannerBounds) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  clearBannerRetryTimer();
+  bannerRetryAttempt = 0;
+  void showAdaptiveBannerForSlot(bannerSnapshot.activeSlotId, lastBannerBounds);
+}
+
+function bindRecoveryListenersOnce(): void {
+  if (recoveryListenersBound) return;
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  recoveryListenersBound = true;
+  window.addEventListener('online', handleOnlineOrForegroundRecovery);
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        handleOnlineOrForegroundRecovery();
+      }
+    });
+  }
+}
+
 async function ensureBannerListenersRegistered(): Promise<void> {
+  bindRecoveryListenersOnce();
   if (bannerNativeListenersRegistered || !checkIsNativeAndroid()) return;
   bannerNativeListenersRegistered = true;
   bannerNativeListenerCleanup = await registerNativeBannerListeners({
     onLoaded: (event) => {
-      bannerSnapshot.loaded = Boolean(event.loaded && event.heightCss > 0);
-      bannerSnapshot.heightCss = bannerSnapshot.loaded ? Math.ceil(event.heightCss) : 0;
-      notifyBannerListeners();
+      if (event.loaded && event.heightCss > 0) {
+        handleNativeBannerLoaded(event.heightCss);
+      }
     },
-    onFailed: () => {
-      bannerSnapshot.loaded = false;
-      bannerSnapshot.heightCss = 0;
-      notifyBannerListeners();
+    onFailed: (event) => {
+      handleNativeBannerFailed(event);
+    },
+    onInterstitialFailed: (event) => {
+      handleNativeInterstitialFailed(event);
     },
   });
 }
@@ -442,7 +642,8 @@ export function setBannerSuppressed(sourceKey: string, suppressed: boolean): voi
   bannerSnapshot.suppressed = next;
   if (prev !== next) {
     if (next) {
-      void hideNativeBanner();
+      clearBannerRetryTimer();
+      void (nativeHooks?.hideBanner ? nativeHooks.hideBanner() : hideNativeBanner());
     }
     notifyBannerListeners();
   }
@@ -456,19 +657,27 @@ export async function showAdaptiveBannerForSlot(
   const config = resolveAdMobConfig();
   if (!config.adsEnabled || !config.bannerAdUnitId) return;
 
+  if (bannerSnapshot.activeSlotId !== slotId) {
+    clearBannerRetryTimer();
+    bannerRetryAttempt = 0;
+  }
   bannerSnapshot.activeSlotId = slotId;
+  lastBannerBounds = { ...bounds };
   await ensureBannerListenersRegistered();
 
   if (bannerSnapshot.suppressed) {
-    await hideNativeBanner();
+    await (nativeHooks?.hideBanner ? nativeHooks.hideBanner() : hideNativeBanner());
     return;
   }
 
-  const res = await showNativeBanner({
+  const payload: NativeBannerBoundsPayload = {
     adUnitId: config.bannerAdUnitId,
     ...bounds,
     visible: !bannerSnapshot.suppressed,
-  });
+  };
+  const res = nativeHooks?.showBanner
+    ? await nativeHooks.showBanner(payload)
+    : await showNativeBanner(payload);
 
   if (bannerSnapshot.activeSlotId !== slotId) return;
 
@@ -477,6 +686,11 @@ export async function showAdaptiveBannerForSlot(
   if (bannerSnapshot.loaded !== nextLoaded || bannerSnapshot.heightCss !== nextHeight) {
     bannerSnapshot.loaded = nextLoaded;
     bannerSnapshot.heightCss = nextHeight;
+    if (nextLoaded) {
+      bannerRetryAttempt = 0;
+      clearBannerRetryTimer();
+      bannerSnapshot.lastError = null;
+    }
     notifyBannerListeners();
   }
 }
@@ -487,18 +701,35 @@ export async function updateAdaptiveBannerSlotBounds(
 ): Promise<void> {
   if (!checkIsNativeAndroid()) return;
   if (bannerSnapshot.activeSlotId !== slotId) return;
-  await updateNativeBannerBounds({
+  lastBannerBounds = { ...bounds };
+  const payload = {
     ...bounds,
     visible: !bannerSnapshot.suppressed,
-  });
+  };
+  await (nativeHooks?.updateBannerBounds
+    ? nativeHooks.updateBannerBounds(payload)
+    : updateNativeBannerBounds(payload));
 }
 
 export async function hideAdaptiveBannerForSlot(slotId: string): Promise<void> {
   if (bannerSnapshot.activeSlotId !== slotId) return;
+  clearBannerRetryTimer();
+  bannerRetryAttempt = 0;
   bannerSnapshot.activeSlotId = null;
   if (checkIsNativeAndroid()) {
-    await hideNativeBanner();
+    await (nativeHooks?.hideBanner ? nativeHooks.hideBanner() : hideNativeBanner());
   }
+}
+
+export async function openAdInspector(): Promise<NativeAdInspectorResult> {
+  if (!checkIsNativeAndroid()) {
+    return { opened: false, reason: 'not_native_android' };
+  }
+  await initAdsIfNeeded();
+  if (nativeHooks?.openAdInspector) {
+    return nativeHooks.openAdInspector();
+  }
+  return openNativeAdInspector();
 }
 
 // ---------------------------------------------------------------------------
@@ -509,7 +740,18 @@ export function _setAdServiceTestHooks(hooks: AdServiceNativeHooks | null): void
   nativeHooks = hooks;
 }
 
+export function _emitBannerFailedForTests(event: NativeBannerFailedEvent): void {
+  handleNativeBannerFailed(event);
+}
+
+export function _emitBannerLoadedForTests(heightCss: number): void {
+  handleNativeBannerLoaded(heightCss);
+}
+
 export function _resetAdServiceRuntimeForTests(): void {
+  clearBannerRetryTimer();
+  bannerRetryAttempt = 0;
+  lastBannerBounds = null;
   hasInitializedSdk = false;
   initPromise = null;
   isShowInFlight = false;
@@ -519,6 +761,7 @@ export function _resetAdServiceRuntimeForTests(): void {
   bannerSnapshot.heightCss = 0;
   bannerSnapshot.suppressed = false;
   bannerSnapshot.activeSlotId = null;
+  bannerSnapshot.lastError = null;
   nativeHooks = null;
   if (bannerNativeListenerCleanup) {
     void bannerNativeListenerCleanup();
@@ -546,4 +789,5 @@ export const adService = {
   showAdaptiveBannerForSlot,
   updateAdaptiveBannerSlotBounds,
   hideAdaptiveBannerForSlot,
+  openAdInspector,
 };

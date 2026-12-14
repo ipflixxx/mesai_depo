@@ -20,6 +20,7 @@ import {
 } from '../services/payrollPdfService';
 import { PayrollReportData } from '../types/mesai';
 import { formatCurrency } from '../utils/calculations';
+import { revokePreviewObjectUrl } from '../utils/exportUtils';
 
 interface ActivePreviewState {
   report: PayrollReportData;
@@ -51,8 +52,10 @@ export const PayrollSettingsSection: React.FC = () => {
 
   useEffect(() => {
     adService.setBannerSuppressed('payroll-preview-modal', Boolean(activePreview));
+    const currentPreviewUrl = activePreview?.previewDataUrl;
     return () => {
       adService.setBannerSuppressed('payroll-preview-modal', false);
+      revokePreviewObjectUrl(currentPreviewUrl);
     };
   }, [activePreview]);
 
@@ -84,7 +87,7 @@ export const PayrollSettingsSection: React.FC = () => {
         month: selectedMonth,
         lang: language,
       });
-      const rendered = renderPayrollPdfDocument(report, language);
+      const rendered = await renderPayrollPdfDocument(report, language);
       if (!rendered) {
         setFeedback({ type: 'error', text: t.payroll.saveFailed });
         return;
@@ -109,19 +112,23 @@ export const PayrollSettingsSection: React.FC = () => {
     }
   };
 
-  const handleOpenHistoryRecord = (report: PayrollReportData) => {
+  const handleOpenHistoryRecord = async (report: PayrollReportData) => {
     setFeedback(null);
-    const rendered = renderPayrollPdfDocument(report, language);
-    if (!rendered) {
+    try {
+      const rendered = await renderPayrollPdfDocument(report, language);
+      if (!rendered) {
+        setFeedback({ type: 'error', text: t.payroll.saveFailed });
+        return;
+      }
+      setActivePreview({
+        report,
+        previewDataUrl: rendered.previewDataUrl,
+        pdfBlob: rendered.pdfBlob,
+        fileName: rendered.fileName,
+      });
+    } catch {
       setFeedback({ type: 'error', text: t.payroll.saveFailed });
-      return;
     }
-    setActivePreview({
-      report,
-      previewDataUrl: rendered.previewDataUrl,
-      pdfBlob: rendered.pdfBlob,
-      fileName: rendered.fileName,
-    });
   };
 
   const handleSaveToDevice = async () => {
@@ -284,7 +291,7 @@ export const PayrollSettingsSection: React.FC = () => {
                   <button
                     type="button"
                     data-testid={`payroll-open-${rec.id}`}
-                    onClick={() => handleOpenHistoryRecord(rec.report)}
+                    onClick={() => void handleOpenHistoryRecord(rec.report)}
                     className="min-h-[36px] px-3 rounded-xl bg-[#EEF2EF] dark:bg-[#222925] border border-[#CFD8D2] dark:border-white/[0.07] text-xs font-semibold text-[#17221B] dark:text-[#F4F7F5] inline-flex items-center gap-1.5"
                   >
                     <Eye className="w-3.5 h-3.5" />

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import { BenefitsEngine } from '../src/benefits/BenefitsEngine';
 import { SickPayInput, UnemploymentInput } from '../src/benefits/types';
@@ -20,10 +22,15 @@ import { APP_ID, APP_VERSION_CODE, APP_VERSION_NAME } from '../src/config/appInf
 import { DEFAULT_COUNTRY_SETTINGS } from '../src/country/CountryManager';
 import { getTranslations, SUPPORTED_LANGUAGES } from '../src/i18n';
 import {
+  _emitBannerFailedForTests,
+  _emitBannerLoadedForTests,
   _resetAdServiceRuntimeForTests,
   _setAdServiceTestHooks,
   adService,
+  classifyAdErrorCategory,
+  computeBannerRetryDelayMs,
 } from '../src/services/adService';
+import { releaseCanvasMemory, revokePreviewObjectUrl } from '../src/utils/exportUtils';
 import { isOfficialHoliday } from '../src/services/holidayService';
 import { buildPayrollReport } from '../src/services/payrollPdfService';
 import { loadSettingsSync } from '../src/services/storageService';
@@ -224,10 +231,10 @@ test('Interstitial frequencies, 60s shared cooldown, calculator deduplication, a
   }
 });
 
-test('Version constants match 1.0.16 (10016) and com.mesai.app', () => {
+test('Version constants match 1.0.17 (10017) and com.mesai.app', () => {
   assert.equal(APP_ID, 'com.mesai.app');
-  assert.equal(APP_VERSION_NAME, '1.0.16');
-  assert.equal(APP_VERSION_CODE, 10016);
+  assert.equal(APP_VERSION_NAME, '1.0.17');
+  assert.equal(APP_VERSION_CODE, 10017);
 });
 
 test('Turkey 2026 tax calculator preserves statutory SGK, stamp exemption, and min-wage exemption', () => {
@@ -1679,6 +1686,122 @@ test('Flexible schedule, calendar day override, and legacy storage stripping pre
   assert.equal(migratedWs.fixed.endTime, '17:00');
   assert.equal(migratedWs.fixed.workdays.length, 6);
 });
+
+test('AdMob LoadAdError classification, bounded banner retry, diagnostics, and Ad Inspector guard behave safely', async () => {
+  assert.equal(classifyAdErrorCategory(0), 'INTERNAL_ERROR');
+  assert.equal(classifyAdErrorCategory(1), 'INVALID_REQUEST');
+  assert.equal(classifyAdErrorCategory(2), 'NETWORK_ERROR');
+  assert.equal(classifyAdErrorCategory(3), 'NO_FILL');
+  assert.equal(classifyAdErrorCategory(9), 'NO_FILL');
+  assert.equal(classifyAdErrorCategory(8), 'APP_ID_MISSING');
+
+  // Config errors never enter a retry loop
+  assert.equal(computeBannerRetryDelayMs(1, 'INVALID_REQUEST'), null);
+  assert.equal(computeBannerRetryDelayMs(1, 'APP_ID_MISSING'), null);
+
+  // Transient errors back off cleanly and stop after 3 attempts
+  assert.equal(computeBannerRetryDelayMs(1, 'NETWORK_ERROR'), 15_000);
+  assert.equal(computeBannerRetryDelayMs(2, 'NETWORK_ERROR'), 30_000);
+  assert.equal(computeBannerRetryDelayMs(3, 'NETWORK_ERROR'), 60_000);
+  assert.equal(computeBannerRetryDelayMs(4, 'NETWORK_ERROR'), null);
+
+  // NO_FILL stops after 2 capped attempts
+  assert.equal(computeBannerRetryDelayMs(1, 'NO_FILL'), 30_000);
+  assert.equal(computeBannerRetryDelayMs(2, 'NO_FILL'), 60_000);
+  assert.equal(computeBannerRetryDelayMs(3, 'NO_FILL'), null);
+
+  // Web runtime safely blocks Ad Inspector
+  _resetAdServiceRuntimeForTests();
+  const webInspector = await adService.openAdInspector();
+  assert.equal(webInspector.opened, false);
+  assert.equal(webInspector.reason, 'not_native_android');
+
+  // Native diagnostic snapshot captures failure then clears cleanly on load
+  let inspectorCalls = 0;
+  _setAdServiceTestHooks({
+    isNativeAndroid: () => true,
+    initAds: async () => true,
+    showBanner: async () => ({ loaded: false, heightCss: 0, loading: true }),
+    hideBanner: async () => undefined,
+    openAdInspector: async () => {
+      inspectorCalls += 1;
+      return { opened: true };
+    },
+  });
+
+  try {
+    await adService.showAdaptiveBannerForSlot('dashboard', {
+      x: 0,
+      y: 200,
+      width: 340,
+      viewportWidth: 360,
+      viewportTopSafe: 24,
+      viewportBottomSafe: 720,
+    });
+    _emitBannerFailedForTests({
+      loaded: false,
+      errorCode: 3,
+      category: 'NO_FILL',
+      domain: 'com.google.android.gms.ads',
+      message: 'No fill.',
+      responseId: 'resp-test-123',
+    });
+    const failedSnap = adService.getBannerSnapshot();
+    assert.equal(failedSnap.loaded, false);
+    assert.equal(failedSnap.heightCss, 0);
+    assert.equal(failedSnap.lastError?.category, 'NO_FILL');
+    assert.equal(failedSnap.lastError?.code, 3);
+    assert.equal(failedSnap.lastError?.responseId, 'resp-test-123');
+
+    _emitBannerLoadedForTests(52);
+    const loadedSnap = adService.getBannerSnapshot();
+    assert.equal(loadedSnap.loaded, true);
+    assert.equal(loadedSnap.heightCss, 52);
+    assert.equal(loadedSnap.lastError, null);
+
+    const nativeInspector = await adService.openAdInspector();
+    assert.equal(nativeInspector.opened, true);
+    assert.equal(inspectorCalls, 1);
+  } finally {
+    _resetAdServiceRuntimeForTests();
+  }
+});
+
+test('Canvas and ObjectURL memory helpers release resources safely and Android R8/Manifest invariants hold', () => {
+  const mockCanvas = { width: 1240, height: 1754 } as unknown as HTMLCanvasElement;
+  releaseCanvasMemory(mockCanvas);
+  assert.equal(mockCanvas.width, 0);
+  assert.equal(mockCanvas.height, 0);
+
+  // revokePreviewObjectUrl safely ignores non-blob URLs and missing URL APIs
+  revokePreviewObjectUrl('data:image/jpeg;base64,abc');
+  revokePreviewObjectUrl(null);
+
+  const rootDir = path.resolve(process.cwd());
+  const gradle = fs.readFileSync(path.join(rootDir, 'android/app/build.gradle'), 'utf8');
+  assert.match(gradle, /ANDROID_VERSION_CODE"\)\s*\?:\s*"10017"/);
+  assert.match(gradle, /ANDROID_VERSION_NAME"\)\s*\?:\s*"1\.0\.17"/);
+  assert.match(gradle, /minifyEnabled\s+true/);
+  assert.match(gradle, /shrinkResources\s+false/);
+  assert.match(gradle, /proguard-android-optimize\.txt/);
+  assert.match(gradle, /ADMOB_IS_TEST_MODE"\)\s*\?:\s*"false"/);
+
+  const proguard = fs.readFileSync(path.join(rootDir, 'android/app/proguard-rules.pro'), 'utf8');
+  assert.match(proguard, /com\.mesai\.app\.MainActivity/);
+  assert.match(proguard, /CapacitorPlugin/);
+  assert.match(proguard, /MesaiAlarmService/);
+  assert.match(proguard, /SourceFile,LineNumberTable/);
+
+  const manifest = fs.readFileSync(
+    path.join(rootDir, 'android/app/src/main/AndroidManifest.xml'),
+    'utf8'
+  );
+  assert.equal(manifest.includes('ACCESS_FINE_LOCATION'), false);
+  assert.equal(manifest.includes('ACCESS_COARSE_LOCATION'), false);
+  assert.equal(manifest.includes('ACCESS_BACKGROUND_LOCATION'), false);
+  assert.ok(manifest.includes('ca-app-pub-6163614817121854~5113437207'));
+});
+
 
 
 
